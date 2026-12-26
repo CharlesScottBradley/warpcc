@@ -256,6 +256,7 @@ struct Options {
     u8 pic = 0, pie = 0;
     bool reactor = false;
     bool shared = false;
+    bool openmp = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
     bool compile_only = false;
@@ -1069,8 +1070,13 @@ Options parse_args(int argc, char** argv) {
                 pic_flag = o.pic ? a : String();
             }
             if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") continue;
-            if (a == "-fopenmp" || a == "-fopenacc" || a.starts_with("-fopenmp-"))
-                option_error("'%s': FTLC does not support OpenMP or OpenACC", a.c_str());
+            if (a == "-fopenmp") {
+                o.openmp = true;
+                o.predefs += "#define _OPENMP 201511\n#include <omp.h>\n";
+                continue;
+            }
+            if (a == "-fopenacc" || a.starts_with("-fopenmp-"))
+                option_error("'%s': FTLC does not support OpenACC or this OpenMP sub-option", a.c_str());
             if (!e)
                 option_error("'%s': not an option FTLC knows (FTLC accepts the -f options it implements and those that "
                              "change nothing in its output)", a.c_str());
@@ -3016,6 +3022,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         lex_prelude(sel, cxx, lx);
     }
     lex_options.cxx = cxx;
+    lex_options.openmp = opt.openmp
+        || (front_units && any_of(*units, [](const Unit& u) { return u.predefs.contains("_OPENMP 201511"); }));
     MixedLibrary mixed_lib{&load, {}};
     if (mixed) mixed_lib.runtime = StringView(runtime_source);
     if (mixed && !from_image) {
@@ -3129,6 +3137,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
     lex_options.spellings = false;
     lex_options.line_map = nullptr;
+    lex_options.openmp = false;
     struct MacroStarts {
         explicit MacroStarts(const Vec<SrcLoc>* s) { diag_fix_set_macro_starts(s); }
         ~MacroStarts() { diag_fix_set_macro_starts(nullptr); }

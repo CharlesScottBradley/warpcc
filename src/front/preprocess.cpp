@@ -2660,6 +2660,18 @@ struct Preprocessor {
                        && (interner().name(in[i].sym) == "push_macro" || interner().name(in[i].sym) == "pop_macro")
                        && in[i + 1].kind == Tok::LParen && in[i + 2].kind == Tok::StrLit) {
                 push_pop_macro(interner().name(in[i].sym) == "push_macro", lx.strings[in[i + 2].str]);
+            } else if (lex_options.openmp && !at_line_end() && in[i].kind == Tok::Ident
+                       && interner().name(in[i].sym) == "omp") {
+                Token at = in[i++];
+                Vec<Token> raw;
+                while (!at_line_end()) raw.push_back(in[i++]);
+                Vec<Token> ex = expand_tokens(raw);
+                String text = "omp";
+                for (const Token& tk : ex) {
+                    text += ' ';
+                    text += tk.kind == Tok::StrLit ? "\"" + lx.strings[tk.str] + "\"" : String(spell(tk));
+                }
+                pragma_operator(at, std::move(text));
             } else if (lx.preprocessed && !at_line_end() && !(in[i].kind == Tok::Ident && in[i].sym == sym_once)) {
                 Token at = in[i];
                 pragma_operator(at, directive_text());

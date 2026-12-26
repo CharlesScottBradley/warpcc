@@ -587,6 +587,7 @@ void lex_code(const StringView& code, SrcLoc at, LexResult& out, Vec<Token>& tok
 }
 
 #include "front/lexer_plugins.cpp"
+#include "front/omp_rewrite.h"
 
 namespace Ftl {
 
@@ -855,6 +856,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     if (out.providers && lex_options.cxx && (interner().find("__import") >= 0 || interner().find("__import_type") >= 0))
         out.providers(out.providers_arg, out, base);
     if (out.preprocessed && out.preprocessed(out.preprocessed_arg, out, base)) return;
+    if (lex_options.openmp) Ftl::Omp::rewrite_tokens(out, base);
     finish_tokens(out.tokens, out, base, true);
     if (keep_raw) {
         out.user_raw = in.p, out.user_raw_n = in.size();

@@ -31,3 +31,4 @@ posix.c
 posix_more.c
 wide_io.c
 sha256.c
+omp.c
