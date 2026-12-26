@@ -47,11 +47,13 @@ static int __warp_omp_rt_sched_chunk = 0;
 static int __warp_omp_pool_size = 0; // number of background worker threads (nth - 1)
 static int __warp_omp_crit_locks[__WARP_OMP_CRIT_SLOTS];
 
-// Active parallel region state (serialized by team_lock; per-worker wake eliminates ABA & thundering herd)
+// Active parallel region state (serialized by team_lock; cache-line padded per-worker slots)
 static int __warp_omp_team_lock = 0;
-static volatile int __warp_omp_w_go[__WARP_OMP_MAX_THREADS];
+static volatile int __warp_omp_w_go[__WARP_OMP_MAX_THREADS * 16];
+static volatile int __warp_omp_w_sleep[__WARP_OMP_MAX_THREADS * 16];
 static volatile int __warp_omp_active_nth = 1;
 static volatile int __warp_omp_done_count = 0;
+static volatile int __warp_omp_master_sleep = 0;
 static __warp_omp_fn __warp_omp_cur_fn = 0;
 static void* __warp_omp_cur_ctx = 0;
 
@@ -67,7 +69,7 @@ static volatile long __warp_omp_work_base = 1;
 static volatile long __warp_omp_work_high = 1;
 static volatile long __warp_omp_work_ctr[__WARP_OMP_WORK_RING];
 static volatile long __warp_omp_work_tag[__WARP_OMP_WORK_RING];
-static volatile long __warp_omp_thread_ep[__WARP_OMP_MAX_THREADS];
+static volatile long __warp_omp_thread_ep[__WARP_OMP_MAX_THREADS * 8];
 
 static int __warp_omp_detect_procs(void) {
   long n = sysconf(84);
@@ -133,16 +135,23 @@ static void* __warp_omp_worker(void* arg) {
   int tid = (int)(long)arg;
   int seen = 0;
   for (;;) {
-    int go = __FTL_LOAD4((int*)&__warp_omp_w_go[tid]);
+    int go = __FTL_LOAD4((int*)&__warp_omp_w_go[tid * 16]);
     if (go == seen) {
       int spin = 0;
-      for (; spin < 4000; ++spin) {
-        go = __FTL_LOAD4((int*)&__warp_omp_w_go[tid]);
+      for (; spin < 16000; ++spin) {
+        go = __FTL_LOAD4((int*)&__warp_omp_w_go[tid * 16]);
         if (go != seen) break;
         __builtin_ftl_asm(5);
       }
-      while ((go = __FTL_LOAD4((int*)&__warp_omp_w_go[tid])) == seen) {
-        __ftl_futex_wait((volatile void*)&__warp_omp_w_go[tid], seen);
+      while ((go = __FTL_LOAD4((int*)&__warp_omp_w_go[tid * 16])) == seen) {
+        __FTL_XCHG4((int*)&__warp_omp_w_sleep[tid * 16], 1);
+        go = __FTL_LOAD4((int*)&__warp_omp_w_go[tid * 16]);
+        if (go != seen) {
+          __FTL_XCHG4((int*)&__warp_omp_w_sleep[tid * 16], 0);
+          break;
+        }
+        __ftl_futex_wait((volatile void*)&__warp_omp_w_go[tid * 16], seen);
+        __FTL_XCHG4((int*)&__warp_omp_w_sleep[tid * 16], 0);
       }
     }
     seen = go;
@@ -160,7 +169,7 @@ static void* __warp_omp_worker(void* arg) {
     __warp_omp_fn fn = __warp_omp_cur_fn;
     void* ctx = __warp_omp_cur_ctx;
     if (fn) fn(ctx, tid, nth);
-    __FTL_XCHG8((long*)&__warp_omp_thread_ep[tid], 0x3fffffffffffffffL);
+    __FTL_XCHG8((long*)&__warp_omp_thread_ep[tid * 8], 0x3fffffffffffffffL);
     __warp_omp_note_work_high(__warp_omp_work_epoch);
     __warp_omp_in_par = 0;
     __warp_omp_level = 0;
@@ -168,7 +177,9 @@ static void* __warp_omp_worker(void* arg) {
     __warp_omp_tid = 0;
     __warp_omp_nth = 1;
     if (__FTL_XADD4((int*)&__warp_omp_done_count, 1) + 1 == nth) {
-      __ftl_futex_wake((volatile void*)&__warp_omp_done_count, 1);
+      if (__FTL_LOAD4((int*)&__warp_omp_master_sleep)) {
+        __ftl_futex_wake((volatile void*)&__warp_omp_done_count, 1);
+      }
     }
   }
   return 0;
@@ -179,7 +190,8 @@ static void __warp_omp_grow_pool(int needed_workers) {
   if (needed_workers >= __WARP_OMP_MAX_THREADS) needed_workers = __WARP_OMP_MAX_THREADS - 1;
   while (__warp_omp_pool_size < needed_workers) {
     int tid = __warp_omp_pool_size + 1;
-    __FTL_XCHG4((int*)&__warp_omp_w_go[tid], 0);
+    __FTL_XCHG4((int*)&__warp_omp_w_go[tid * 16], 0);
+    __FTL_XCHG4((int*)&__warp_omp_w_sleep[tid * 16], 0);
     pthread_t th;
     if (pthread_create(&th, 0, __warp_omp_worker, (void*)(long)tid) != 0) break;
     pthread_detach(th);
@@ -228,11 +240,13 @@ void __warp_omp_parallel_c(int req_threads, __warp_omp_fn fn, void* ctx) {
   __FTL_XCHG8((long*)&__warp_omp_work_base, new_work);
   __FTL_XCHG8((long*)&__warp_omp_work_high, new_work);
   for (int t = 0; t < nth; ++t) {
-    __FTL_XCHG8((long*)&__warp_omp_thread_ep[t], new_work);
+    __FTL_XCHG8((long*)&__warp_omp_thread_ep[t * 8], new_work);
   }
   for (int t = 1; t < nth; ++t) {
-    __FTL_XADD4((int*)&__warp_omp_w_go[t], 1);
-    __ftl_futex_wake((volatile void*)&__warp_omp_w_go[t], 1);
+    __FTL_XADD4((int*)&__warp_omp_w_go[t * 16], 1);
+    if (__FTL_LOAD4((int*)&__warp_omp_w_sleep[t * 16])) {
+      __ftl_futex_wake((volatile void*)&__warp_omp_w_go[t * 16], 1);
+    }
   }
 
   __warp_omp_tid = 0;
@@ -257,11 +271,13 @@ void __warp_omp_parallel_c(int req_threads, __warp_omp_fn fn, void* ctx) {
   if (__FTL_XADD4((int*)&__warp_omp_done_count, 1) + 1 < nth) {
     int spin = 0;
     while (__FTL_LOAD4((int*)&__warp_omp_done_count) < nth) {
-      if (++spin < 4000) {
+      if (++spin < 16000) {
         __builtin_ftl_asm(5);
       } else {
+        __FTL_XCHG4((int*)&__warp_omp_master_sleep, 1);
         int cur = __FTL_LOAD4((int*)&__warp_omp_done_count);
         if (cur < nth) __ftl_futex_wait((volatile void*)&__warp_omp_done_count, cur);
+        __FTL_XCHG4((int*)&__warp_omp_master_sleep, 0);
       }
     }
   }
@@ -300,7 +316,7 @@ long* __warp_omp_work_slot(void) {
     return &__warp_omp_serial_ctr;
   }
   long ep = ++__warp_omp_work_epoch;
-  __FTL_XCHG8((long*)&__warp_omp_thread_ep[__warp_omp_tid], ep);
+  __FTL_XCHG8((long*)&__warp_omp_thread_ep[__warp_omp_tid * 8], ep);
   unsigned slot = (unsigned)ep & (__WARP_OMP_WORK_RING - 1);
   long initing = ep << 1;
   long ready = initing | 1L;
@@ -313,7 +329,7 @@ long* __warp_omp_work_slot(void) {
         // Ensure every thread in the team has moved past old_ep before recycling this ring slot
         int busy = 0;
         for (int t = 0; t < nth; ++t) {
-          if (__FTL_LOAD8((long*)&__warp_omp_thread_ep[t]) <= old_ep) {
+          if (__FTL_LOAD8((long*)&__warp_omp_thread_ep[t * 8]) <= old_ep) {
             busy = 1;
             break;
           }
