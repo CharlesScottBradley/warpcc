@@ -3789,6 +3789,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::AtomicOr:
             case AsmOp::AtomicNand:
             case AsmOp::AtomicXor: {
+                size &= 15;
                 if (size == 1) bytes({0x0F, 0xB6, 0x07});
                 else if (size == 2) bytes({0x0F, 0xB7, 0x07});
                 else mem_op(false, 0, 0x8B, 0);
@@ -3801,16 +3802,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 bytes({0x75, u8(i64(loop) - i64(a_.pos() + 2))});
                 return;
             }
-            case AsmOp::AtomicStore: mem_op(false, 0, 0x89, 6); break;
+            case AsmOp::AtomicStore: size &= 15; mem_op(false, 0, 0x89, 6); break;
             case AsmOp::AtomicXchg:
+                size &= 15;
                 a_.mov_rr(RAX, RSI, true);
                 mem_op(false, 0, 0x87, 0);
                 return;
             case AsmOp::AtomicXadd:
+                size &= 15;
                 a_.mov_rr(RAX, RSI, true);
                 mem_op(true, 1, 0xC1, 0);
                 return;
-            case AsmOp::AtomicCas: mem_op(true, 1, 0xB1, 6); return;
+            case AsmOp::AtomicCas: size &= 15; mem_op(true, 1, 0xB1, 6); return;
             case AsmOp::AtomicCas16:
                 a_.mov_rr(R11, RBX, true);
                 a_.mov_rr(R8, RDX, true);
@@ -6480,7 +6483,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
             return;
         }
-        int size = int(asm_arg(i));
+        int size = int(asm_arg(i) & 15);
         if (asm_kind(i) == AsmOp::AtomicLoad) {
             MemRef mr = mem_of(i->ops[1], GTmp);
             Reg d = dest(i, is_fp(i->ty) ? XS : STmp);

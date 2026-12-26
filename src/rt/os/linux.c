@@ -193,7 +193,7 @@ void __ftl_thread_exit(void* r) {
     __builtin_syscall(__FTL_NR_munmap, (long)__ftl_alloca_base, __ftl_alloca_cap);
   __ftl_owner_exit();
   __ftl_spare_put_all_at_exit();
-  for (int k = 0; k < 2; k++)
+  for (int k = 0; k < 4; k++)
     if (__ftl_big_cache[k]) __builtin_syscall(__FTL_NR_munmap, (long)(__ftl_big_cache[k] - 16), __ftl_big_size(__ftl_big_cache[k]) + 16);
   for (;;) __builtin_syscall(__FTL_NR_exit, 0);
 }

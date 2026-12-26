@@ -14,14 +14,22 @@ inline Cond invert(Cond c) { return static_cast<Cond>(c ^ 1); }
 inline u32 add_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
     return 0x11000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
 }
+inline u32 adds_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
+    return 0x31000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
+}
 inline u32 sub_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
     return 0x51000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
 }
-inline u32 subs_imm(u32 sf, u32 rd, u32 rn, u32 imm12) { return 0x71000000u | sf << 31 | (imm12 & 0xFFF) << 10 | rn << 5 | rd; }
+inline u32 subs_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
+    return 0x71000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
+}
 inline u32 cmp_imm(u32 sf, u32 rn, u32 imm12) { return subs_imm(sf, ZR, rn, imm12); }
 inline u32 cmn_imm(u32 sf, u32 rn, u32 imm12) { return 0x31000000u | sf << 31 | (imm12 & 0xFFF) << 10 | rn << 5 | ZR; }
 inline u32 add_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
     return 0x0B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
+}
+inline u32 adds_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
+    return 0x2B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
 }
 inline u32 sub_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
     return 0x4B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
@@ -29,7 +37,11 @@ inline u32 sub_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
 inline u32 add_ext(bool sub, u32 rd, u32 rn, u32 rm, u32 option, u32 imm3) {
     return (sub ? 0xCB200000u : 0x8B200000u) | rm << 16 | option << 13 | imm3 << 10 | rn << 5 | rd;
 }
-inline u32 subs_reg(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x6B000000u | sf << 31 | rm << 16 | rn << 5 | rd; }
+inline u32 subs_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
+    return 0x6B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
+}
+inline u32 adc(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x1A000000u | sf << 31 | rm << 16 | rn << 5 | rd; }
+inline u32 sbc(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x5A000000u | sf << 31 | rm << 16 | rn << 5 | rd; }
 inline u32 cmp_reg(u32 sf, u32 rn, u32 rm) { return subs_reg(sf, ZR, rn, rm); }
 inline u32 mov_sp(u32 rd, u32 rn) { return add_imm(1, rd, rn, 0); }
 
@@ -182,13 +194,20 @@ inline u32 ldar(u32 size, u32 rt, u32 rn) { return size << 30 | 0x08DFFC00u | rn
 inline u32 stlr(u32 size, u32 rt, u32 rn) { return size << 30 | 0x089FFC00u | rn << 5 | rt; }
 inline u32 ldaxr(u32 size, u32 rt, u32 rn) { return size << 30 | 0x085FFC00u | rn << 5 | rt; }
 inline u32 stlxr(u32 size, u32 rs, u32 rt, u32 rn) { return size << 30 | 0x0800FC00u | rs << 16 | rn << 5 | rt; }
-inline u32 casal(u32 size, u32 rs, u32 rt, u32 rn) { return size << 30 | 0x08E0FC00u | rs << 16 | rn << 5 | rt; }
-inline u32 caspal(u32 rs, u32 rt, u32 rn) { return 0x4860FC00u | rs << 16 | rn << 5 | rt; }
-inline u32 swpal(u32 size, u32 rs, u32 rt, u32 rn) { return size << 30 | 0x38E08000u | rs << 16 | rn << 5 | rt; }
-enum class LdOp : u32 { Add = 0, Clr = 1, Eor = 2, Set = 3 };
-inline u32 ldopal(LdOp op, u32 size, u32 rs, u32 rt, u32 rn) {
-    return size << 30 | 0x38E00000u | rs << 16 | u32(op) << 12 | rn << 5 | rt;
+inline u32 cas(u32 size, u32 ar, u32 rs, u32 rt, u32 rn) {
+    return size << 30 | 0x08A07C00u | ((ar >> 1) & 1) << 22 | (ar & 1) << 15 | rs << 16 | rn << 5 | rt;
 }
+inline u32 casal(u32 size, u32 rs, u32 rt, u32 rn) { return cas(size, 3, rs, rt, rn); }
+inline u32 caspal(u32 rs, u32 rt, u32 rn) { return 0x4860FC00u | rs << 16 | rn << 5 | rt; }
+inline u32 swp(u32 size, u32 ar, u32 rs, u32 rt, u32 rn) {
+    return size << 30 | 0x38208000u | (ar & 3) << 22 | rs << 16 | rn << 5 | rt;
+}
+inline u32 swpal(u32 size, u32 rs, u32 rt, u32 rn) { return swp(size, 3, rs, rt, rn); }
+enum class LdOp : u32 { Add = 0, Clr = 1, Eor = 2, Set = 3 };
+inline u32 ldop(LdOp op, u32 size, u32 ar, u32 rs, u32 rt, u32 rn) {
+    return size << 30 | 0x38200000u | (ar & 3) << 22 | rs << 16 | u32(op) << 12 | rn << 5 | rt;
+}
+inline u32 ldopal(LdOp op, u32 size, u32 rs, u32 rt, u32 rn) { return ldop(op, size, 3, rs, rt, rn); }
 inline u32 svc0() { return 0xD4000001u; }
 inline u32 nop() { return 0xD503201Fu; }
 inline u32 yield() { return 0xD503203Fu; }

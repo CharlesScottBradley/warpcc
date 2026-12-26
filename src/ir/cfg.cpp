@@ -632,8 +632,15 @@ namespace {
 [[maybe_unused]] f32 branch_weight(const Block* s) {
     if (unlikely_block(s)) return 1.0f / 16;
     if (s->hint_cold) return 0.625f;
-    const Inst* t = s->terminator();
-    return t && t->op == Op::Ret && s->preds.size() == 1 ? 0.25f : 1.0f;
+    const Block* tgt = s;
+    if (tgt->insts.size() == 1 && tgt->insts[0]->op == Op::Br && tgt->succs.size() == 1) tgt = tgt->succs[0];
+    if (unlikely_block(tgt)) return 1.0f / 16;
+    const Inst* t = tgt->terminator();
+    if (t && t->op == Op::Ret && tgt->preds.size() == 1) return 0.25f;
+    if (tgt->succs.size() == 1 && tgt->succs[0]->preds.size() >= 2
+        && any_of(tgt->insts, [](const Inst* i) { return !i->dead && i->op == Op::Call; }))
+        return 0.125f;
+    return 1.0f;
 }
 f32 opcode_weight(const Block* b, usize j) {
     const Inst* t = b->terminator();

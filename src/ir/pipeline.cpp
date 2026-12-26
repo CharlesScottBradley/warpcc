@@ -403,7 +403,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             if (if_convert(f, vectors_free(m, f), false, true)) simplify_cfg(f), simplify(f);
         }
-        if (target_has_x86_vector_ops) GATED(loops, reassociate_loop_chains(f, true));
+        GATED(loops, reassociate_loop_chains(f, true));
         if (GATED(loops, count_up_loops(f))) {
             simplify(f);
             eliminate_dead_code(f);
@@ -411,8 +411,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (GATED(loops, fill_loops_as_memset(f, memset_fn, memmove_fn)))
             simplify_cfg(f), simplify(f), eliminate_dead_code(f);
         if (GATED(loops, remove_empty_counted_loops(f))) clean();
-        if (target_has_x86_vector_ops) canonicalize_constants(f);
-        if (target_has_x86_vector_ops && Facts::on) [[unlikely]] Facts::loops_seen(f);
+        canonicalize_constants(f);
+        if (Facts::on) [[unlikely]] Facts::loops_seen(f);
         u64 isa = isa_of(m.isa, f);
         if (target_vector_bits
             && GATED(loops, vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), m.optimize_size))) {
@@ -495,7 +495,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (floats) floats = has_floats(f);
         if (GATED(floats, narrow_floats(f))) eliminate_dead_code(f);
         if (GATED(floats, form_fp_abs(f))) eliminate_dead_code(f);
-        if (target_has_x86_vector_ops && (isa_of(m.isa, f) & Avx2)
+        if ((!target_has_x86_vector_ops || (isa_of(m.isa, f) & Avx2))
             && GATED(floats, if_convert(f, vectors_free(m, f), true)))
             simplify_cfg(f), simplify(f), eliminate_dead_code(f);
         if (form_value_tables(m, f)) simplify(f), eliminate_dead_code(f);
@@ -503,10 +503,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         merge_select_diamonds(f);
         branch_loaded_steps(f);
         branch_recurrent_selects(f);
-        if (target_has_x86_vector_ops) {
-            prefetch_tree_descents(f);
-            if (prefetch_search_probes(f)) eliminate_dead_code(f);
-        }
+        prefetch_tree_descents(f);
+        if (prefetch_search_probes(f)) eliminate_dead_code(f);
         bool fresh = false;
         bool merged = merge_constant_stores(f, &fresh);
         if (fresh && fold_fresh_local_loads(f)) {

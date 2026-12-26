@@ -115,6 +115,13 @@ int main(int argc, char** argv) {
     steps.push_back({"diff_opt_omp_dyn_combo",
                      cc + " --diff-opt -std=c++23 -fopenmp -lz tests_warpcc/test_dyn_omp_combo.cpp < /dev/null"});
 
+    // --- Piece 4: ARM64 Performance & Correctness Upgrades (Fixes A, B, C) ---
+    steps.push_back({"build_a64_perf_O3",
+                     cc + " -std=c++23 -O3 tests_warpcc/test_a64_perf.cpp -o tests_warpcc/test_a64_perf"});
+    steps.push_back({"run_a64_perf_O3", "./tests_warpcc/test_a64_perf"});
+    steps.push_back({"diff_opt_a64_perf",
+                     cc + " --diff-opt -std=c++23 tests_warpcc/test_a64_perf.cpp < /dev/null"});
+
     int passed = 0;
     for (const auto& s : steps) {
         if (run_cmd(s.cmd) != 0) {
