@@ -1,0 +1,8 @@
+build/
+tests_warpcc/*.dylib
+tests_warpcc/*.so
+tests_warpcc/*.o
+tests_warpcc/run_suite
+tests_warpcc/test_*
+!tests_warpcc/*.cpp
+!tests_warpcc/*.hpp
