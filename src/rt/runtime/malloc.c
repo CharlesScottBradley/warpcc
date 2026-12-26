@@ -418,16 +418,19 @@ long __ftl_class_size(long c) {
   long k = c - 65;
   return (4 + (k & 3) + 1) << (10 + k / 4 - 2);
 }
-__thread char* __ftl_big_cache[2];
+__thread char* __ftl_big_cache[4];
 #define __FTL_BIG_KEEP (8388608L - 16)
 long __ftl_big_size(char* b) { return b ? __FTL_SIZE(*(long*)(b - 16)) : 0; }
 __attribute__((noinline)) void* __ftl_malloc_slow(unsigned long n) {
   if (__FTL_HARD && !__ftl_heap_key) __ftl_heap_key_init();
   if (n > 1048576) {
     if (n > 0x7fffffffffffL) { errno = 12; return 0; }
-    long s0 = __ftl_big_size(__ftl_big_cache[0]), s1 = __ftl_big_size(__ftl_big_cache[1]);
-    int k = s0 >= s1 ? 0 : 1;
-    if ((k ? s1 : s0) < (long)n) k = -1;
+    int k = -1;
+    long best = 0x7fffffffffffffffL;
+    for (int i = 0; i < 4; ++i) {
+      long s = __ftl_big_size(__ftl_big_cache[i]);
+      if (s >= (long)n && s < best) best = s, k = i;
+    }
     if (k >= 0) {
       char* b = __ftl_big_cache[k];
       __ftl_big_cache[k] = 0;
@@ -550,7 +553,7 @@ void __ftl_purge_note(long sz) {
   long at = (long)__FTL_PURGE_BYTES << __ftl_purge_shift;
   if ((__ftl_purgeable += sz) <= at) return;
   __ftl_check_cycling(at);
-  if (__ftl_cycling && __ftl_purge_shift < 2) {
+  if (__ftl_cycling && __ftl_purge_shift < 4) {
     __ftl_purge_shift++;
     return;
   }
@@ -563,14 +566,19 @@ void __ftl_free_slow(char* c, long w) {
   if (cls == 255) {
     __ftl_mem_live -= sz;
     if (sz <= 67108864) {
-      int k = __ftl_big_size(__ftl_big_cache[0]) <= __ftl_big_size(__ftl_big_cache[1]) ? 0 : 1;
+      int k = 0;
+      long smallest = __ftl_big_size(__ftl_big_cache[0]);
+      for (int i = 1; i < 4; ++i) {
+        long s = __ftl_big_size(__ftl_big_cache[i]);
+        if (s < smallest) smallest = s, k = i;
+      }
       char* e = __ftl_big_cache[k];
-      if (__ftl_big_size(e) < sz &&
+      if (smallest < sz &&
           (sz <= __FTL_BIG_KEEP || !__builtin_syscall(__FTL_NR_madvise, (long)(c + __FTL_BIG_KEEP), sz - __FTL_BIG_KEEP, 4))) {
         __ftl_big_cache[k] = c;
         if (!e) return;
         c = e;
-        sz = __ftl_big_size(e);
+        sz = smallest;
       }
     }
     __builtin_syscall(__FTL_NR_munmap, (long)(c - 16), sz + 16);
@@ -582,7 +590,8 @@ void __ftl_free_slow(char* c, long w) {
 __attribute__((noinline)) void __ftl_free_dead(char* c) {
   long cls = *(long*)(c - 16) >> 48;
   if (cls < 105 && ((long*)c)[1] == __ftl_heap_key) __ftl_double_free_check(c, __ftl_free_lists[cls]);
-  if (cls == 255 && (c == __ftl_big_cache[0] || c == __ftl_big_cache[1])) __ftl_double_free_check(c, c);
+  if (cls == 255 && (c == __ftl_big_cache[0] || c == __ftl_big_cache[1] || c == __ftl_big_cache[2] || c == __ftl_big_cache[3]))
+    __ftl_double_free_check(c, c);
 }
 __attribute__((noinline)) void __ftl_free_hdr(char* c) {
   if (__FTL_HARD && *(long*)(c - 8) != (__FTL_TAG(c))) __ftl_free_dead(c);

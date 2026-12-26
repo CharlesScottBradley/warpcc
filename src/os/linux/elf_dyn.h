@@ -328,6 +328,8 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
         dyn_entries.push_back({9, 24}); // DT_RELAENT
     }
     dyn_entries.push_back({30, 8}); // DT_FLAGS = DF_BIND_NOW
+    if (is_shared && any_of(m.funcs, [](const Function* f) { return f && f->name.starts_with("__warp_omp_"); }))
+        dyn_entries.push_back({0x6ffffffbLL, 0x00000008ULL}); // DT_FLAGS_1 = DF_1_NODELETE (OpenMP persistent pool)
     dyn_entries.push_back({0, 0}); // DT_NULL
 
     rw_align(8);

@@ -220,6 +220,11 @@ static_assert(sizeof(Inst) == 64, "Inst: one cache line");
 [[nodiscard]] inline AsmOp asm_kind(const Inst* i) { return asm_imm_kind(i->imm); }
 [[nodiscard]] inline i64 asm_arg(const Inst* i) { return asm_imm_arg(i->imm); }
 inline constexpr u32 asm_plain_access = 16;
+inline constexpr u32 asm_mo_shift = 5;
+inline constexpr u32 asm_mo_mask = 3u << asm_mo_shift;
+inline constexpr u32 asm_mo_relaxed = 1u << asm_mo_shift;
+inline constexpr u32 asm_mo_acquire = 2u << asm_mo_shift;
+inline constexpr u32 asm_mo_release = 3u << asm_mo_shift;
 [[nodiscard]] inline bool is_asm(const Inst* i, AsmOp k) { return i->op == Op::Syscall && asm_kind(i) == k; }
 
 struct alignas(64) Block {

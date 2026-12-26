@@ -37,18 +37,18 @@ template <class T> struct atomic : __ftl_atomic_dt<T> {
   atomic& operator=(const atomic&) volatile = delete;
   static constexpr bool is_always_lock_free = __lf;
   bool is_lock_free() const noexcept { return __lf; }
-  T load(memory_order o = memory_order_seq_cst) const noexcept { return __ftl_aload(&__v); }
+  T load(memory_order o = memory_order_seq_cst) const noexcept { return __ftl_aload(&__v, (int)o); }
   void store(T v, memory_order o = memory_order_seq_cst) noexcept { __ftl_astore(&__v, v, (int)o); }
-  T exchange(T v, memory_order = memory_order_seq_cst) noexcept { return __ftl_axchg(&__v, v); }
-  bool compare_exchange_strong(T& e, T d, memory_order = memory_order_seq_cst) noexcept { return __ftl_acas(&__v, e, d); }
-  bool compare_exchange_weak(T& e, T d, memory_order = memory_order_seq_cst) noexcept { return __ftl_acas(&__v, e, d); }
-  bool compare_exchange_strong(T& e, T d, memory_order, memory_order) noexcept { return __ftl_acas(&__v, e, d); }
-  bool compare_exchange_weak(T& e, T d, memory_order, memory_order) noexcept { return __ftl_acas(&__v, e, d); }
-  template <class D> requires __ftl_aarith<T> T fetch_add(D d, memory_order = memory_order_seq_cst) noexcept { return __ftl_afetch<0>(&__v, (typename atomic::difference_type)d); }
-  template <class D> requires __ftl_aarith<T> T fetch_sub(D d, memory_order = memory_order_seq_cst) noexcept { return __ftl_afetch<1>(&__v, (typename atomic::difference_type)d); }
-  T fetch_and(T d, memory_order = memory_order_seq_cst) noexcept requires __ftl_aint<T> { return __ftl_afetch<2>(&__v, d); }
-  T fetch_or(T d, memory_order = memory_order_seq_cst) noexcept requires __ftl_aint<T> { return __ftl_afetch<3>(&__v, d); }
-  T fetch_xor(T d, memory_order = memory_order_seq_cst) noexcept requires __ftl_aint<T> { return __ftl_afetch<4>(&__v, d); }
+  T exchange(T v, memory_order o = memory_order_seq_cst) noexcept { return __ftl_axchg(&__v, v, (int)o); }
+  bool compare_exchange_strong(T& e, T d, memory_order o = memory_order_seq_cst) noexcept { return __ftl_acas(&__v, e, d, (int)o); }
+  bool compare_exchange_weak(T& e, T d, memory_order o = memory_order_seq_cst) noexcept { return __ftl_acas(&__v, e, d, (int)o); }
+  bool compare_exchange_strong(T& e, T d, memory_order s, memory_order f) noexcept { return __ftl_acas(&__v, e, d, (int)s > (int)f ? (int)s : (int)f); }
+  bool compare_exchange_weak(T& e, T d, memory_order s, memory_order f) noexcept { return __ftl_acas(&__v, e, d, (int)s > (int)f ? (int)s : (int)f); }
+  template <class D> requires __ftl_aarith<T> T fetch_add(D d, memory_order o = memory_order_seq_cst) noexcept { return __ftl_afetch<0>(&__v, (typename atomic::difference_type)d, (int)o); }
+  template <class D> requires __ftl_aarith<T> T fetch_sub(D d, memory_order o = memory_order_seq_cst) noexcept { return __ftl_afetch<1>(&__v, (typename atomic::difference_type)d, (int)o); }
+  T fetch_and(T d, memory_order o = memory_order_seq_cst) noexcept requires __ftl_aint<T> { return __ftl_afetch<2>(&__v, d, (int)o); }
+  T fetch_or(T d, memory_order o = memory_order_seq_cst) noexcept requires __ftl_aint<T> { return __ftl_afetch<3>(&__v, d, (int)o); }
+  T fetch_xor(T d, memory_order o = memory_order_seq_cst) noexcept requires __ftl_aint<T> { return __ftl_afetch<4>(&__v, d, (int)o); }
   operator T() const noexcept { return load(); }
   operator T() const volatile noexcept { return const_cast<const atomic*>(this)->load(); }
   T operator=(T v) noexcept {

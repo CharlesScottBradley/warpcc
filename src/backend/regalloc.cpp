@@ -301,8 +301,8 @@ class LinearScan {
             const LiveInterval& iv = ivs_[v];
             f32 limit = save_limit(iv);
             bool no_preserved = !(iv.allowed & ~cfg_.clobber_mask);
-            if (iv.save_cost > 0 && iv.save_cost < limit && (no_preserved || iv.copies.empty()) && iv.parent < 0
-                && (no_preserved || limit - iv.save_cost >= 16))
+            bool ok_copy = no_preserved || iv.copies.empty() || iv.save_cost < limit * 0.5f;
+            if (iv.save_cost > 0 && iv.save_cost < limit && ok_copy && iv.parent < 0)
                 gain += limit - iv.save_cost;
         }
         for (i32 r = 0; r < 64; ++r)
@@ -315,7 +315,7 @@ class LinearScan {
         return true;
     }
     f32 save_limit(const LiveInterval& iv) const {
-        return iv.allowed & ~cfg_.clobber_mask ? iv.weight * 0.25f : iv.weight;
+        return iv.allowed & ~cfg_.clobber_mask ? iv.weight * 0.75f : iv.weight;
     }
     Vec<LiveInterval>& ivs_;
     const RegAllocConfig& cfg_;
@@ -841,7 +841,9 @@ class LinearScan {
                 chosen = r;
         if (const LiveInterval& c = ivs_[cur]; saving_ && clobbered && c.save_cost >= 0 && c.parent < 0) {
             bool no_preserved = !(c.allowed & ~cfg_.clobber_mask);
-            if (chosen < 0 ? c.save_cost < save_limit(c) && (no_preserved || c.copies.empty())
+            f32 lim = save_limit(c);
+            bool ok_copy = no_preserved || c.copies.empty() || c.save_cost < lim * 0.5f;
+            if (chosen < 0 ? c.save_cost < lim && ok_copy
                            : want_save_[cur] != 0) {
                 i32 r = pick(cur, blocked | ~cfg_.clobber_mask);
                 if (r >= 0) chosen = r, ivs_[cur].saved = true;
