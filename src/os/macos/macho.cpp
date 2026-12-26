@@ -137,6 +137,7 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 }
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+    const u64 image_base = img.shared ? 0 : Ftl::Backend::image_base;
     usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
     u64 text_addr = image_base + text_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
@@ -165,6 +166,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             if (at == libraries.end()) libraries.push_back(library);
         }
     }
+    for (const auto& [g, _] : m.host_data_exports)
+        if (g >= 0 && usize(g) < m.globals.size() && !m.globals[g].tls) live(false, g);
     while (!work.empty())
         for (const auto& r : m.globals[take_back(work)].relocs)
             if (r.global_index >= 0 || r.string_index >= 0)
@@ -199,6 +202,14 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     u64 got = con.addr;
     con.data.resize(imports.size() * 8, 0);
     put_globals(con, Const);
+    u64 mod_init_addr = 0;
+    usize con_const_size = con.data.size();
+    if (img.shared) {
+        con.align(8);
+        con_const_size = con.data.size();
+        mod_init_addr = con.end();
+        con.data.resize(con.data.size() + 8, 0);
+    }
     Bytes data{round_page(con.end())};
     put_globals(data, Data);
     u32 tls_align = 64;
@@ -240,6 +251,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     Vec<u64> pointers;
     auto pointer = [&](u64 at, u64 v) { (at < data.addr ? con : data).set(at, v), pointers.push_back(at); };
     pointer(tcb, tcb);
+    if (img.shared) pointer(mod_init_addr, text_addr);
     for (usize i = 0; i < m.globals.size(); ++i) {
         const auto& g = m.globals[i];
         if (g.zero || !glob_live[i]) continue;
@@ -310,8 +322,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     }
 
     Vec<Segment> segs;
-    auto off_of = [](u64 addr) { return addr - image_base; };
-    segs.push_back({.name = "__PAGEZERO", .vm_size = image_base});
+    auto off_of = [&](u64 addr) { return addr - image_base; };
+    if (!img.shared) segs.push_back({.name = "__PAGEZERO", .vm_size = image_base});
     segs.push_back(
         {.name = "__TEXT",
          .addr = image_base,
@@ -327,7 +339,14 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     segs.push_back(
         {"__DATA_CONST", con.addr, data.addr - con.addr, off_of(con.addr), data.addr - con.addr, 3, 0x10, {}}
     );
-    segs.back().sections = {{"__const", con.addr, con.data.size(), off_of(con.addr), 3}};
+    if (img.shared) {
+        segs.back().sections = {
+            {"__const", con.addr, con_const_size, off_of(con.addr), 3},
+            {"__mod_init_func", mod_init_addr, 8, off_of(mod_init_addr), 3, 0x9}
+        };
+    } else {
+        segs.back().sections = {{"__const", con.addr, con.data.size(), off_of(con.addr), 3}};
+    }
     segs.push_back(
         {"__DATA",
          data.addr,
@@ -374,7 +393,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         append_shown_name(shown, name);
         symbol(shown, 0x0e, section, 0, addr), ++n_local;
     };
-    enum : u8 { InText = 1, InTextConst = 3, InDataConst = 4, InData = 5, InBss = 6 };
+    const u8 InText = 1, InTextConst = 3, InDataConst = 4, InData = img.shared ? 6 : 5, InBss = img.shared ? 7 : 6;
     if (img.debug || img.symbols || debug_env().syms)
         for (const Function* f : m.funcs)
             if (f->text_pos >= 0) local(f->name, InText, text_addr + u64(f->text_pos));
@@ -391,11 +410,30 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                 glob_addr[i]
             );
         }
-    for (const Import& i : imports) symbol(i.symbol, 1, 0, u16(i.library << 8), 0);
-    Vec<Pair<String, u64>> exported;
+    struct ExpSym {
+        String name;
+        u64 off;
+        u8 sec;
+    };
+    Vec<ExpSym> exp_syms;
     for (const auto& [f, name] : m.host_exports)
-        exported.push_back({"_" + name, text_off + u64(f->text_pos)});
-    sort(exported);
+        if (f->text_pos >= 0) exp_syms.push_back({"_" + name, text_off + u64(f->text_pos), InText});
+    for (const auto& [g_idx, name] : m.host_data_exports) {
+        if (g_idx < 0 || usize(g_idx) >= m.globals.size() || !glob_live[g_idx] || m.globals[g_idx].tls) continue;
+        const Global& g = m.globals[g_idx];
+        u8 sec = g.zero ? InBss : place[g_idx] == Text ? InTextConst : place[g_idx] == Const ? InDataConst : InData;
+        exp_syms.push_back({"_" + name, glob_addr[g_idx] - image_base, sec});
+    }
+    sort(exp_syms, [](const ExpSym& a, const ExpSym& b) { return a.name < b.name; });
+    Vec<Pair<String, u64>> exported;
+    u32 n_extdef = 0;
+    for (const ExpSym& e : exp_syms) {
+        if (!exported.empty() && exported.back().first == e.name) continue;
+        exported.push_back({e.name, e.off});
+        symbol(e.name, 0x0f, e.sec, 0, image_base + e.off);
+        ++n_extdef;
+    }
+    for (const Import& i : imports) symbol(i.symbol, 1, 0, u16(i.library << 8), 0);
     String exports;
     if (!exported.empty()) put_export_node(exports, exported, 0);
     Vec<Pair<const char*, String>> parts;
@@ -421,8 +459,10 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         file += s;
         return u32(file.size() - s.size());
     };
-    String rebase = rebase_opcodes(pointers, segs), bind = bind_opcodes(imports, 2, 0);
-    u32 rebase_off = blob(rebase), bind_off = blob(bind), exports_off = exports.empty() ? 0 : blob(exports),
+    String rebase = rebase_opcodes(pointers, segs);
+    String bind = imports.empty() ? String() : bind_opcodes(imports, img.shared ? 1 : 2, 0);
+    u32 rebase_off = blob(rebase), bind_off = bind.empty() ? 0 : blob(bind),
+        exports_off = exports.empty() ? 0 : blob(exports),
         sym_off = blob(symbols), str_off = blob(strings);
     file.append((16 - file.size() % 16) % 16, '\0');
     String ident(StringView(path).substr(StringView(path).rfind('/') + 1));
@@ -440,22 +480,29 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         {0x80000022, 48, rebase_off, u32(rebase.size()), bind_off, u32(bind.size()), 0, 0, 0,
          0, exports_off, u32(exports.size())}
     );
-    words({2, 24, sym_off, n_local + n_imports, str_off, u32(strings.size())});
-    words({0xb, 80, 0, n_local, n_local, 0, n_local, n_imports, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
-    put_string_command(lc, 0xe, {}, "/usr/lib/dyld");
+    words({2, 24, sym_off, n_local + n_extdef + n_imports, str_off, u32(strings.size())});
+    words({0xb, 80, 0, n_local, n_local, n_extdef, n_local + n_extdef, n_imports, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    if (img.shared) {
+        String id_name = !img.install_name.empty() ? img.install_name : String(ident);
+        put_string_command(lc, 0xd, {2, 0x10000, 0x10000}, id_name);
+    } else {
+        put_string_command(lc, 0xe, {}, "/usr/lib/dyld");
+    }
     usize uuid = 32 + lc.size() + 8;
     words({0x1b, 24, 0, 0, 0, 0});
     words({0x32, 24, 1, min_macos, sdk_macos, 0});
-    words({0x80000028, 24, u32(text_off), 0, 0, 0});
+    if (!img.shared) words({0x80000028, 24, u32(text_off), 0, 0, 0});
     for (StringView l : libraries)
         put_string_command(
             lc, 0xc, {2, 0x10000, 0x10000},
-            l.contains('/') ? String(l) : "/System/Library/Frameworks/" + String(l) + ".framework/" + String(l)
+            l.contains('/') || l.starts_with("@") ? String(l) : "/System/Library/Frameworks/" + String(l) + ".framework/" + String(l)
         );
+    for (const String& rp : img.rpaths) put_string_command(lc, 0x8000001cu, {}, rp);
     words({0x1d, 16, u32(sign_off), u32(sign_size)});
-    u32 n_commands = u32(segs.size() + libraries.size()) + 8;
+    u32 n_commands = u32(segs.size() + libraries.size() + img.rpaths.size()) + (img.shared ? 7u : 8u);
     String head;
-    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, 2u, n_commands, u32(lc.size()), 0x200085u, 0u})
+    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, img.shared ? 6u : 2u, n_commands, u32(lc.size()),
+                  img.shared ? 0x00100085u : 0x200085u, 0u})
         put_le(head, v);
     head += lc;
     if (head.size() > headers_size) fatal("internal: the Mach-O load commands take %zu bytes", head.size());

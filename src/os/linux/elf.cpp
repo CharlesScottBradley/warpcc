@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "backend/backend.h"
+#if !defined(FTL_OS_WINDOWS)
+#include "os/linux/elf_dyn.h"
+#endif
 
 namespace Ftl::Backend {
 
@@ -135,6 +138,14 @@ struct SymbolData {
 #endif
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+#if !defined(FTL_OS_WINDOWS)
+    bool has_host_imp = !m.host_imports.empty()
+        || any_of(img.relocs, [](const Reloc& r) {
+               return (r.kind == RelocKind::A64Call26 || r.kind == RelocKind::CallRel32) && r.func
+                   && r.func->text_pos < 0 && target_host_function(r.func->name);
+           });
+    if (img.shared || has_host_imp) return dyn_elf::write_dynamic_elf(path, img, m);
+#endif
     usize text_off = img.code_align > 16 && !target_os_windows
         ? (elf_headers_size + img.code_align - 1) & ~usize(img.code_align - 1)
         : text_offset;
@@ -306,7 +317,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::A64AdrPage21:
             case RelocKind::A64Lo12: {
                 if constexpr (arch_info.arch != Arch::A64) break;
-                u64 addr = glob_addr[r.index] + u64(r.addend);
+                u64 addr = (r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend);
                 if (r.kind == RelocKind::A64AdrPage21) {
                     i64 pages = i64(addr >> 12) - i64((image_base + text_off + r.at) >> 12);
                     if (pages >= i64{1} << 20 || pages < -(i64{1} << 20)) fatal("data segment too far for adrp");

@@ -7171,6 +7171,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         g->global = true;
         g->tls = ds.is_tls;
         g->is_const = cxx() ? decl_const(ty, ds) : c_const;
+        g->extern_c = !in_runtime() && (user_extern_c_ || !cxx()) && !decl_internal_ && !ds.static_kw;
+        g->internal_linkage = in_runtime() || decl_internal_ || ds.static_kw || (cur_ns_ && nss_[cur_ns_].sym == 0);
         g->data.assign(ty->size, 0);
         declare(name, EntryKind::Var, g, 0, loc);
         prog_.globals.push_back(g);

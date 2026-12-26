@@ -217,8 +217,10 @@ struct Options {
     const char* input = nullptr;
     Vec<const char*> inputs;
     Vec<String> lib_dirs;
+    Vec<String> rpaths;
     Vec<String> exports;
     Vec<Pair<usize, String>> libs;
+    String install_name;
     String dep_file, dep_target;
     String output = Ftl::target_os_windows ? "a.exe" : "a.out";
     Vec<String> include_dirs;
@@ -248,6 +250,7 @@ struct Options {
     Tri x87_long_double = Tri::Default;
     u8 pic = 0, pie = 0;
     bool reactor = false;
+    bool shared = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
     bool compile_only = false;
@@ -826,7 +829,8 @@ bool takes_value(StringView a) {
     return a == "-o" || a == "-x" || a == "-I" || a == "-j" || a == "-l" || a == "-L" || a == "-MF" || a == "-MT" || a == "-MQ"
         || a == "-isystem" || a == "-iquote" || a == "-idirafter" || a == "-D" || a == "-U" || a == "-include"
         || a == "--color" || a == "--colour" || a == "-Xlinker" || a == "-Xassembler" || a == "--param"
-        || a == "--pgo-train" || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot"));
+        || a == "--pgo-train" || a == "-install_name" || a == "-rpath"
+        || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot"));
 }
 
 int asm_extension(StringView path) {
@@ -855,6 +859,7 @@ Options parse_args(int argc, char** argv) {
     };
     Vec<String> link_warnings;
     Vec<String> unknown_warnings;
+    String pic_flag;
     bool unknown_warning_off = false;
     bool verbose = false;
     bool level_given = false;
@@ -960,11 +965,21 @@ Options parse_args(int argc, char** argv) {
                 if (e == v && e < a.size()) v = e + 1, e = min(a.find(',', v), a.size());
                 if (e > v && a.compare(at, 2, "-l") == 0) o.libs.push_back({o.inputs.size(), a.substr(v, e - v)});
                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
+                StringView tok = StringView(a).substr(at, e - at);
+                if (tok.starts_with("--export=")) o.exports.push_back(String(tok.substr(9)));
+                else if (tok.starts_with("-soname=")) o.install_name = String(tok.substr(8));
+                else if (tok.starts_with("-install_name=")) o.install_name = String(tok.substr(14));
+                else if (tok.starts_with("-rpath=")) o.rpaths.push_back(String(tok.substr(7)));
+                else if ((tok == "-install_name" || tok == "-soname" || tok == "-rpath") && e < a.size()) {
+                    usize n0 = e + 1, n1 = min(a.find(',', n0), a.size());
+                    String val = a.substr(n0, n1 - n0);
+                    if (tok == "-rpath") o.rpaths.push_back(std::move(val));
+                    else o.install_name = std::move(val);
+                    e = n1;
+                }
             }
             if (!Ftl::target_os_unix) {
                 if (a[2] == 'l') wasm_link_options(o, a, link_warnings);
-            } else if (a.contains(",--export=")) {
-                option_error("'%s' is a WebAssembly option: this ftlc does not write WebAssembly", a.c_str());
             } else if (a.contains(",stack-size=")) {
                 option_error("FTLC does not support '%s': the main thread's stack size comes from the "
                              "system (ulimit -s)", a.c_str());
@@ -1043,7 +1058,7 @@ Options parse_args(int argc, char** argv) {
             if (StringView p = StringView(a).substr(a.starts_with("-fno-") ? 5 : 2);
                 p == "pic" || p == "PIC" || p == "pie" || p == "PIE") {
                 o.pic = a[2] == 'n' ? 0 : p[1] == 'I' ? 2 : 1, o.pie = p[2] == 'e' || p[2] == 'E' ? o.pic : 0;
-                if (o.pic) note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
+                pic_flag = o.pic ? a : String();
             }
             if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") continue;
             if (a == "-fopenmp" || a == "-fopenacc" || a.starts_with("-fopenmp-"))
@@ -1193,9 +1208,9 @@ Options parse_args(int argc, char** argv) {
             while (++i < argc) o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
         else if (a == "--param" && i + 1 < argc) ++i;
         else if (a.starts_with("--param=")) continue;
-        else if (a == "-shared")
-            option_error("'%s': FTLC does not support shared libraries (it writes static executables)",
-                         a.c_str());
+        else if (a == "-shared" || a == "-dynamiclib") o.shared = true;
+        else if (a == "-install_name" && i + 1 < argc) o.install_name = argv[++i];
+        else if (a == "-rpath" && i + 1 < argc) o.rpaths.push_back(argv[++i]);
         else if (a == "-pg" || a == "--coverage")
             option_error("'%s': FTLC does not support profiling or coverage",
                        a.c_str());
@@ -1317,6 +1332,9 @@ Options parse_args(int argc, char** argv) {
     if (Ftl::target_has_stack_protector && (o.link.ssp || o.link.ssp_strong || o.link.ssp_all))
         o.predefs.insert(0, o.link.ssp_all ? "#define __SSP_ALL__ 2\n"
                             : o.link.ssp ? "#define __SSP__ 1\n" : "#define __SSP_STRONG__ 3\n");
+    if (o.shared && !o.pic) o.pic = 2;
+    if (o.pic && !o.shared && !pic_flag.empty())
+        note_no_effect(pic_flag + " has no effect: FTLC's executables load at a fixed address");
     if (o.pic)
         o.predefs.insert(0, std::format("#define __pic__ {0}\n#define __PIC__ {0}\n", int(o.pic))
                                 + (o.pie ? std::format("#define __pie__ {0}\n#define __PIE__ {0}\n", int(o.pie)) : ""));
@@ -3115,7 +3133,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.shared;
+    parse_setup.shared = opt.shared;
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3166,16 +3185,63 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         diag_summary();
         return 0;
     }
-    if constexpr (Ftl::target_has_host_names)
+    if constexpr (Ftl::target_has_host_names) {
+        auto exportable_shared = [](const Func* f) {
+            if (!f->body || f->runtime || f->lazy || f->dispatcher || f->implicit || f->va) return false;
+            if (f->attrs & Ftl::FnAttr::Internal) return false;
+            auto number = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
+            if (!(f->ty->base->kind == TypeKind::Void || number(f->ty->base))) return false;
+            if (!std::ranges::all_of(f->ty->params, number)) return false;
+            if constexpr (Ftl::target_os_unix) {
+                for (const Type* t : f->ty->params)
+                    if (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func) return false;
+                for (int left[2] = {8, 8}; const Type* t : f->ty->params)
+                    if (Ftl::arch_info.arch == Ftl::Arch::A64 && --left[t->is_float()] < 0 && t->size < 8) return false;
+            }
+            return true;
+        };
+        if (opt.shared) {
+            UnorderedSet<String> seen_exp;
+            for (Func* f : prog.funcs) {
+                if (!exportable_shared(f)) continue;
+                StringView n = interner().name(f->name);
+                if (n.empty() || n.starts_with("__") || n == "main") continue;
+                if (f->extern_c || f->c_linkage || !cxx) {
+                    if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                    if (seen_exp.insert(String(n)).second) {
+                        prog.host_names[f][2] = interner().intern(n) + 1;
+                        if (!contains(prog.roots, f)) prog.roots.push_back(f);
+                    }
+                }
+            }
+            UnorderedSet<String> seen_data_exp;
+            for (Var* v : prog.globals) {
+                if (!v || !v->global || v->tls || v->undefined || v->weak_undef || v->internal_linkage || !v->ty
+                    || !v->extern_c)
+                    continue;
+                StringView n = interner().name(v->name);
+                if (n.empty() || n.starts_with("__") || n.starts_with(".") || n.find_first_of("<> ") != StringView::npos)
+                    continue;
+                if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                if (seen_exp.contains(String(n)) || !seen_data_exp.insert(String(n)).second) continue;
+                v->referenced = true;
+                if (!v->is_const) v->written = v->addr_taken = true;
+                prog.host_data_exports.push_back({v, String(n)});
+            }
+        }
         for (const String& name : opt.exports) {
             auto it = find_if(prog.funcs, [&](const Func* f) {
-                return f->body && !(f->attrs & Ftl::FnAttr::Internal) && interner().name(f->name) == name;
+                StringView fn = interner().name(f->name);
+                if (f->extern_c)
+                    if (usize pos = fn.rfind("::"); pos != StringView::npos) fn.remove_prefix(pos + 2);
+                return f->body && !(f->attrs & Ftl::FnAttr::Internal) && fn == name;
             });
             if (it == prog.funcs.end()) fatal("-Wl,--export={}: no function '{}' is defined", name, name);
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
-    if (!prog.main && !opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
+    }
+    if (!prog.main && !opt.assembly && !opt.reactor && !opt.shared) fatal("undefined reference to 'main'");
     if (!prog.main)
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit) prog.roots.push_back(f);
@@ -3236,6 +3302,24 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 
     mod.avx2 = (opt.isa & Avx2) != 0;
     mod.reactor = opt.reactor;
+    mod.shared = opt.shared;
+    if constexpr (Ftl::target_os_linux) {
+        bool dyn_linux = !mod.host_imports.empty();
+        for (const IR::Function* f : mod.funcs) {
+            if (dyn_linux) break;
+            for (const IR::Block* b : f->blocks) {
+                if (dyn_linux) break;
+                for (const IR::Inst* ins : b->insts)
+                    if (ins->op == IR::Op::Call && ins->callee && ins->callee->blocks.empty()
+                        && Ftl::target_host_function(ins->callee->name)) {
+                        dyn_linux = true;
+                        break;
+                    }
+            }
+        }
+        mod.indirect_linux_tls = mod.shared || dyn_linux;
+    }
+    mod.install_name = opt.install_name;
     mod.max_memory = opt.max_memory;
     mod.null_checks = !opt.link.delete_null_checks || (Ftl::sanitize.checks & Ftl::SanNull);
     mod.zmm = opt.zmm && (opt.isa & Avx512);
@@ -3251,13 +3335,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
+    co.shared = opt.shared;
+    co.install_name = opt.install_name;
+    co.rpaths = opt.rpaths;
     Backend::Executable exe(co);
     bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
     if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
-        && !co.symbols && !debug_env().syms) {
+        && !co.symbols && !debug_env().syms && !opt.shared && !mod.indirect_linux_tls) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
 #endif

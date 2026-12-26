@@ -31,13 +31,13 @@ struct DataFix {
     RelocKind kind;
 };
 void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, bool tls) {
-    if (target_os_macos && !tls) {
+    if (!tls) {
         fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64AdrPage21});
         a.ins(0x90000000u | r);
         fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64Lo12});
         return a.ins(add_imm(1, r, r, 0));
     }
-    fixes.push_back({u32(a.pos()), index, 0, is_string, tls ? RelocKind::A64MovTpOff32 : RelocKind::A64MovAbs32});
+    fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64MovTpOff32});
     a.ins(movz(1, r, 0));
     a.ins(movk(1, r, 0, 1));
 }
@@ -904,6 +904,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     }
                     mov_addr(a_, out_.data, r, i32(v->imm), false, true);
                     a_.ins(sxtw(r, r));
+                    if (target_os_linux && mod_.indirect_linux_tls) return;
                     a_.ins(mrs_tpidr(t));
                     a_.ins(add_reg(1, r, r, t));
                     return;
@@ -2452,8 +2453,8 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "__ftl_fnptr_raw") {
-        for (u32 w : {0xF140401Fu, 0x54000103u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
-                      0xAA0503E4u, 0xD61F0200u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
+        for (u32 w : {0xF140401Fu, 0x54000143u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
+                      0xAA0503E4u, 0xAA0603E5u, 0xAA0703E6u, 0xD61F0200u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
             a.ins(w);
         return true;
     }
@@ -2515,9 +2516,25 @@ void Executable::begin(IR::Module& m) {
     A64Asm& a = s_->entry.a;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
+    if (opts_.shared) {
+        a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+        a.ins(mov_sp(FP, SP));
+        if constexpr (target_os_macos) {
+            if (Function* hook = find_function(m, String(target_start_hook).c_str())) {
+                mov_addr(a, s_->entry.data, X0, s_->tcb, false, false);
+                a.ins(movz(1, 1, 0));
+                a.ins(movz(1, 2, 0));
+                emit_call(s_->entry, hook);
+            }
+        }
+        if (m.global_init) emit_call(s_->entry, m.global_init);
+        a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
+        a.ins(ret());
+        return;
+    }
     if constexpr (target_os_macos) {
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, 19 + k, k));
-    } else {
+    } else if (!m.indirect_linux_tls) {
         mov_addr(a, s_->entry.data, T0, s_->tcb, false, false);
         a.ins(msr_tpidr(T0));
     }
@@ -2574,6 +2591,9 @@ void Executable::write(const char* path) {
     link.tcb = s_->tcb;
     link.debug = opts_.debug, link.input = opts_.input, link.cxx = opts_.cxx;
     link.symbols = opts_.symbols;
+    link.shared = opts_.shared;
+    link.install_name = opts_.install_name;
+    link.rpaths = opts_.rpaths;
     Vec<u8> text = std::move(s_->entry.a.code);
     auto add = [&](usize base, const Vec<DataFix>& data, const Vec<CallFix>& calls, const IR::Function* f) {
         for (const DataFix& d : data) {

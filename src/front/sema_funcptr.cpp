@@ -1826,11 +1826,11 @@ bool Parser::build_fn_dispatchers() {
                 raw &= word(p);
                 ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
             }
-            raw &= ints <= 5 && floats <= 8;
+            raw &= ints <= (arch_info.arch == Arch::A64 ? 7 : 5) && floats <= 8;
             if (raw && from_data) raw_fn = runtime_func("__ftl_fnptr_raw");
             i64 span = 0;
             for (Func* f : *all) span = max(span, func_ids_[f]);
-            table = raw && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
+            table = !parse_setup.shared && raw && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
         }
         d->fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };

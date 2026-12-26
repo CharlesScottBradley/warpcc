@@ -206,6 +206,58 @@ void __ftl_thread_main(struct __ftl_thread* t) {
   __ftl_thread_exit(t->fn(t->arg));
 }
 #if !defined(__ftl_host_os__)
+#define __FTL_STLS_CAP 512
+static unsigned long __ftl_stls_tp[__FTL_STLS_CAP];
+static void* __ftl_stls_tcb[__FTL_STLS_CAP];
+static int __ftl_stls_lock = 0;
+
+__attribute__((noinline)) void* __ftl_shared_tls_get(void) {
+  unsigned long tp = (unsigned long)__builtin_ftl_asm(19);
+  if (!tp) return (void*)__ftl_tls_info[2];
+  if (((unsigned long*)tp)[0] == tp && ((unsigned long*)tp)[6] == 0x57415250544C5331UL) return (void*)tp;
+  unsigned idx = (unsigned)((tp >> 6) ^ (tp >> 15)) & (__FTL_STLS_CAP - 1);
+  for (unsigned probe = 0; probe < __FTL_STLS_CAP; ++probe) {
+    unsigned s = (idx + probe) & (__FTL_STLS_CAP - 1);
+    unsigned long cur = __FTL_LOAD8((long*)&__ftl_stls_tp[s]);
+    if (cur == tp) return __ftl_stls_tcb[s];
+    if (cur == 0) break;
+  }
+  while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
+  for (unsigned probe = 0; probe < __FTL_STLS_CAP; ++probe) {
+    unsigned s = (idx + probe) & (__FTL_STLS_CAP - 1);
+    unsigned long cur = __ftl_stls_tp[s];
+    if (cur == tp) {
+      void* found = __ftl_stls_tcb[s];
+      __FTL_XCHG4(&__ftl_stls_lock, 0);
+      return found;
+    }
+    if (cur == 0) {
+      long tls = __ftl_tls_info[1];
+      long align = __ftl_tls_info[3] > 64 ? __ftl_tls_info[3] : 64;
+      long init = __ftl_tls_info[4];
+      long bytes = (tls + 64 + align + 4095) & ~4095L;
+      char* map = (char*)__builtin_syscall(__FTL_NR_mmap, 0, bytes, 3, 0x22, -1, 0);
+      if ((unsigned long)map > (unsigned long)-4096L) {
+        __FTL_XCHG4(&__ftl_stls_lock, 0);
+        return (void*)__ftl_tls_info[2];
+      }
+      char* tcb = (char*)(((unsigned long)(map + tls) + (unsigned long)(align - 1)) & ~(unsigned long)(align - 1));
+      *(char**)tcb = tcb;
+      ((unsigned long*)tcb)[6] = 0x57415250544C5331UL;
+      if (init > 0) {
+        void* memcpy(void* d, const void* src, unsigned long n);
+        memcpy(tcb - init, (char*)__ftl_tls_info[0] + (tls - init), (unsigned long)init);
+      }
+      __ftl_stls_tcb[s] = tcb;
+      __FTL_XCHG8((long*)&__ftl_stls_tp[s], (long)tp);
+      __FTL_XCHG4(&__ftl_stls_lock, 0);
+      return tcb;
+    }
+  }
+  __FTL_XCHG4(&__ftl_stls_lock, 0);
+  return (void*)__ftl_tls_info[2];
+}
+
 long __ftl_clone(long flags, char* stack, int* ptid, int* ctid, char* tls, struct __ftl_thread* t) {
   if (!flags) __ftl_thread_main(t);
   return __builtin_syscall(__FTL_NR_clone, flags, (long)stack, (long)ptid, (long)ctid, (long)tls);
@@ -289,6 +341,7 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
     memset(b, 0, (unsigned long)(map + size - b));
   }
   *(char**)tcb = tcb;
+  ((unsigned long*)tcb)[6] = 0x57415250544C5331UL;
   if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
   char* block = tcb - tls;
   void* memcpy(void* d, const void* s, unsigned long n);

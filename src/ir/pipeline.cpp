@@ -541,7 +541,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         sink_single_uses(f);
     }
     realign_locals(f);
-    if (!f.switches.empty()) lower_switches(f, target_has_jump_tables), canonicalize_constants(f);
+    if (!f.switches.empty()) lower_switches(f, target_has_jump_tables && !m.shared), canonicalize_constants(f);
     compute_rpo(f);
 #ifdef FTL_CHECKED
     checked_dominance(f, "the passes after the last checkpoint");
@@ -909,6 +909,41 @@ static void memo_lookup(Module& m, FunctionSink* sink, int level) {
         if (f->c_runtime) sink->memo(*f, level);
 }
 
+void lower_shared_linux_tls(Module& m) {
+    if constexpr (!target_os_linux) return;
+    if (!m.indirect_linux_tls || none_of(m.globals, [](const Global& g) { return g.tls; })) return;
+    Function* tls_fn = nullptr;
+    for (Function* f : m.funcs)
+        if (f->is_runtime && f->name == "__ftl_shared_tls_get") {
+            tls_fn = f;
+            break;
+        }
+    if (!tls_fn) return;
+    for (Function* f : m.funcs) {
+        if (f == tls_fn || f->blocks.empty()) continue;
+        for (Block* b : f->blocks) {
+            for (usize k = 0; k < b->insts.size(); ++k) {
+                Inst* ga = b->insts[k];
+                if (ga->op != Op::GlobalAddr || ga->imm < 0 || usize(ga->imm) >= m.globals.size()
+                    || !m.globals[ga->imm].tls)
+                    continue;
+                Inst* base = f->new_inst(Op::Call, Ty::I64);
+                base->callee = tls_fn;
+                b->insert_at(k, base);
+                Inst* addr = f->new_inst(Op::Add, Ty::I64);
+                addr->ops = {base, ga};
+                b->insert_at(k + 2, addr);
+                for (Block* ub : f->blocks)
+                    for (Inst* u : ub->insts)
+                        if (u != addr)
+                            for (Inst*& op : u->ops)
+                                if (op == ga) op = addr;
+                k += 2;
+            }
+        }
+    }
+}
+
 void optimize(Module& m, int level, FunctionSink* sink) {
     auto mark_allocators = [&] {
         bool own_malloc
@@ -972,6 +1007,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             return_in_registers(m);
         }
         if (sink) sink->begin(m);
+        lower_shared_linux_tls(m);
         memo_lookup(m, sink, inlined ? -1 : 0);
         for_each_function(m, m.funcs, [&](Function& f) {
             if (f.code) return;
@@ -1086,6 +1122,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
                 if (f->name == "memmove") memmove_fn = f;
             }
     if (sink) sink->begin(m);
+    lower_shared_linux_tls(m);
     memo_lookup(m, sink, level);
     Vec<i32> rep_of = sink && sink->copies && !Facts::on ? identical_functions(m) : Vec<i32>(m.funcs.size(), -1);
     bool verify = verify_memos();

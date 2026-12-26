@@ -60,6 +60,8 @@ int __darwin___ulock_wake(unsigned, volatile void*, unsigned long); void __darwi
 int __darwin__NSGetExecutablePath(char*, unsigned*); int __darwin_accept(int, void*, unsigned*);
 void __darwin_arc4random_buf(void*, unsigned long); int __darwin_bind(int, const void*, unsigned);
 int __darwin_clock_getres(int, void*); int __darwin_clock_gettime(int, void*);
+void* __darwin_dlopen(const char*, int); void* __darwin_dlsym(void*, const char*);
+int __darwin_dlclose(void*); char* __darwin_dlerror(void); int __darwin_dladdr(const void*, void*);
 int __darwin_connect(int, const void*, unsigned); int __darwin_dup2(int, int);
 int __darwin_execve(const char*, char* const*, char* const*); int __darwin_faccessat(int, const char*, int, int);
 int __darwin_fchmodat(int, const char*, unsigned short, int);

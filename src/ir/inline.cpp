@@ -2605,6 +2605,10 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+    if (m.global_init) visit(m.global_init);
+    if (m.indirect_linux_tls && target_os_linux)
+        for (Function* f : m.funcs)
+            if (f->is_runtime && f->name == "__ftl_shared_tls_get") visit(f);
   again:
     while (!work.empty()) {
         Function* f = take_back(work);

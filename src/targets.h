@@ -82,14 +82,14 @@ inline constexpr HostPrefix target_host_prefixes[] = {{"__darwin_", "/usr/lib/li
 //@end
 inline constexpr StringView target_start_hook = "__ftl_host_init";
 #else
-inline constexpr bool target_host_function(StringView) { return false; }
+//@names-reported
+inline constexpr HostPrefix target_host_prefixes[] = {{"__linux_", "libc.so.6"}};
+//@end
 inline constexpr StringView target_start_hook = "";
 #endif
-#if !defined(FTL_OS_LINUX)
 inline bool target_host_function(StringView name) {
     return std::ranges::any_of(target_host_prefixes, [&](const HostPrefix& h) { return name.starts_with(h.prefix); });
 }
-#endif
 
 inline bool plain_char_signed = arch_info.char_signed;
 inline constexpr LongDouble target_long_double = arch_info.long_double;
@@ -143,7 +143,7 @@ inline constexpr bool target_has_sockets = target_os_unix;
 inline constexpr bool target_has_ipc = target_os_unix;
 inline constexpr bool target_has_dup = target_os_unix;
 inline constexpr bool target_has_users = target_os_unix;
-inline constexpr bool target_has_host_names = !target_os_linux;
+inline constexpr bool target_has_host_names = true;
 
 struct TargetOps {
     bool mulh = target_has_mulh;

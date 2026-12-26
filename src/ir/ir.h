@@ -775,7 +775,10 @@ struct Module {
     FunctionSizes function_sizes;
     Vec<bool> string_used;
     Function* main = nullptr;
+    Function* global_init = nullptr;
+    String install_name;
     i64 exc_flag = -1;
+    bool shared = false;
     bool lazy_guards = false;
     bool global_uses_ready = false;
     bool avx2 = false;
@@ -789,9 +792,11 @@ struct Module {
     bool coroutines = false;
     bool gnu_vectors = false;
     bool reactor = false;
+    bool indirect_linux_tls = false;
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
+    Vec<Pair<i32, String>> host_data_exports;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

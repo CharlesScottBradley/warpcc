@@ -462,10 +462,8 @@ class Lowerer {
             user = sh.node[nd].f;
             reach(*sh.node[nd].refs);
         }
-#if !defined(FTL_OS_LINUX)
         lower_host_names(prog, mod,
                          [](const Func* f) { return f->lower_node ? LowerShared::node_of(f).irf : nullptr; });
-#endif
         if (!undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
         for (auto [g, u] : undefined) {
             Function* irf = LowerShared::node_of(g).irf;
@@ -500,6 +498,11 @@ class Lowerer {
                     }
                 }
         mod.main = prog.main ? LowerShared::node_of(prog.main).irf : nullptr;
+        mod.global_init = prog.global_init && prog.global_init->lower_node
+            ? LowerShared::node_of(prog.global_init).irf
+            : nullptr;
+        for (const auto& [v, name] : prog.host_data_exports)
+            if (v->id >= 0 && usize(v->id) < mod.globals.size()) mod.host_data_exports.push_back({v->id, name});
         if (prog.exc_active) mod.exc_flag = prog.exc_active->id;
         mod.fn_ids = prog.fn_ids;
         mod.coroutines = prog.has_coroutines;

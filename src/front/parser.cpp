@@ -87,6 +87,22 @@ Program Parser::run() {
     if (stack_protector)
         for (const char* f : {"__ftl_ssp_init", "__stack_chk_fail"}) prog_.roots.push_back(rt(f));
     drain_lazy();
+    if constexpr (target_os_linux) {
+        bool linux_dyn = parse_setup.shared || parse_setup.dyn_linux
+            || any_of(prog_.funcs, [](const Func* f) {
+                   return !f->body && f->referenced && target_host_function(interner().name(f->name));
+               });
+        if (!linux_dyn)
+            for (const auto& [name, f] : runtime_)
+                if (!f->body && f->referenced && target_host_function(name)) {
+                    linux_dyn = true;
+                    break;
+                }
+        if (linux_dyn && runtime_func("__ftl_shared_tls_get")) {
+            prog_.roots.push_back(rt("__ftl_shared_tls_get"));
+            drain_lazy();
+        }
+    }
     f64 fv;
     for (auto [init, g, loc, name, instance] : constexpr_dyn_)
         if (i64 v; (!instance || g->referenced)
@@ -231,8 +247,10 @@ Program Parser::run() {
     for (Func* f : prog_.funcs)
         if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
-    if constexpr (target_has_host_names)
-        if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
+    if (!prog_.main && global_init_ && !global_init_->body->list().empty()) {
+        prog_.global_init = global_init_;
+        prog_.roots.push_back(global_init_);
+    }
     std::erase(prog_.globals, nullptr);
     prog_.vec_layout = hook(HookId::vec_layout);
     prog_.str_layout = hook(HookId::str_layout);

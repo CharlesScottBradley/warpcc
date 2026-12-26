@@ -917,6 +917,35 @@ void syslog(int pri, const char* f, ...) {
   va_end(ap);
 }
 typedef struct { const char* dli_fname; void* dli_fbase; const char* dli_sname; void* dli_saddr; } Dl_info;
+#if defined(__APPLE__)
+void* dlopen(const char* file, int mode) {
+  int d = 0;
+  if (mode & 2) d |= 0x2;
+  else d |= 0x1;
+  d |= (mode & 256) ? 0x8 : 0x4;
+  if (mode & 4) d |= 0x10;
+  if (mode & 4096) d |= 0x80;
+  return __darwin_dlopen(file, d);
+}
+void* dlsym(void* handle, const char* name) {
+  if (!handle) handle = (void*)(long)-2;
+  return __darwin_dlsym(handle, name);
+}
+int dlclose(void* handle) { return __darwin_dlclose(handle); }
+char* dlerror(void) { return __darwin_dlerror(); }
+int dladdr(const void* addr, Dl_info* info) { return __darwin_dladdr(addr, info); }
+#elif defined(__linux__)
+void* __linux_dlopen(const char*, int);
+void* __linux_dlsym(void*, const char*);
+int __linux_dlclose(void*);
+char* __linux_dlerror(void);
+int __linux_dladdr(const void*, Dl_info*);
+void* dlopen(const char* file, int mode) { return __linux_dlopen(file, mode); }
+void* dlsym(void* handle, const char* name) { return __linux_dlsym(handle, name); }
+int dlclose(void* handle) { return __linux_dlclose(handle); }
+char* dlerror(void) { return __linux_dlerror(); }
+int dladdr(const void* addr, Dl_info* info) { return __linux_dladdr(addr, info); }
+#else
 static int __ftl_dl_failed;
 void* dlopen(const char* file, int mode) { return __ftl_dl_failed = 1, (void*)0; }
 void* dlsym(void* handle, const char* name) { return __ftl_dl_failed = 1, (void*)0; }
@@ -927,6 +956,7 @@ char* dlerror(void) {
   return failed ? "FTLC does not support dynamic loading" : 0;
 }
 int dladdr(const void* addr, Dl_info* info) { return 0; }
+#endif
 #if !defined(__x86_64__)
 void* memset(void* d, int c, unsigned long n) {
   unsigned char* p = (unsigned char*)d;

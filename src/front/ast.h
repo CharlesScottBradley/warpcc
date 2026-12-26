@@ -453,6 +453,8 @@ struct Var {
     bool header_code_use = false;
     bool spec_def = false;
     bool unused_cand = false;
+    bool extern_c = false;
+    bool internal_linkage = false;
     SrcLoc loc;
     Type* ty;
     struct Func* cleanup = nullptr;
@@ -773,8 +775,10 @@ struct Program {
     UnorderedMap<const Type*, EnumRange> enum_ranges;
     UnorderedMap<u32, u16> rt_fn_attrs;
     Func* main = nullptr;
+    Func* global_init = nullptr;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
+    Vec<Pair<const Var*, String>> host_data_exports;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;

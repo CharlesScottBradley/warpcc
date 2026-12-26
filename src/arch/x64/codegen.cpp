@@ -563,7 +563,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     fatal("internal: x64: a float Select the -O0 fixup walk did not see in {}", f_.name);
 #endif
         if (f_.float_selects) lower_float_selects();
-        if (opt_) form_switches(f_);
+        if (opt_ && !mod_.shared) form_switches(f_);
         remove_unreachable(f_);
         if (any_of(f_.blocks, [](const Block* b) {
                 return !b->insts.empty() && b->insts[0]->op == Op::Phi;
@@ -1059,7 +1059,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
         fold_tls_addresses();
         compute_positions();
-        if (opt_) find_jump_tables();
+        if (opt_ && !mod_.shared) find_jump_tables();
         compute_scratch_points();
         vec_loads_.clear();
         build_intervals(compute_live_out());
@@ -1561,7 +1561,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (e != u) skip_[e->id] = Fold::Rmw;
     }
     void fold_tls_addresses() {
-        if (!has_tls_ || target_os_windows) return;
+        if (!has_tls_ || target_os_windows || mod_.indirect_linux_tls) return;
         auto only_accesses = [&](auto& self, Inst* a) -> bool {
             for (Inst* u : uses_[a->id]) {
                 if (u->ops[0] != a || (u->ops.size() > 1 && u->ops[1] == a)) return false;
@@ -1862,6 +1862,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
 
     bool indexable(Inst* add) {
         Inst* x = add->ops[0];
+        if (mod_.shared) {
+            Inst* r = x;
+            while (r->op == Op::Add && skip_[r->id] == Fold::Address) r = r->ops[0];
+            if ((r->op == Op::GlobalAddr || r->op == Op::StrAddr) && !(has_tls_ && is_tls_addr(r))) return false;
+        }
         return !(skip_[x->id] == Fold::Address && !disp_const(x->ops[1]));
     }
     bool sym_indexed(const Inst* i) const {
@@ -2768,6 +2773,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool is_imm32(Inst* v) const { return v->op == Op::Const && fits_i32(v->imm); }
     static constexpr i32 sym_placeholder = INT32_MAX;
     bool is_sym_imm(Inst* v) const {
+        if (mod_.shared) return false;
         return (v->op == Op::GlobalAddr || v->op == Op::StrAddr) && skip_[v->id] == Fold::Remat && !(has_tls_ && is_tls_addr(v));
     }
     void sym_imm_reloc(Inst* v, i64 addend = 0) {
@@ -2971,6 +2977,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Inst* idx = y;
             u8 scale = lea_index(idx);
             if (skip_[idx->id] == Fold::LowBits) idx = idx->ops[0];
+            if (mod_.shared && b.sym >= 0 && !b.tls) {
+                b.m = Mem{materialize_addr(b, scratch), NoReg, 1, 0};
+                b.sym = -1;
+            }
             b.m.index = in_reg(idx) ? reg_of(idx) : get_gpr(idx, fast_tmp_ != NoReg ? fast_gpr_ : gpr_tmp());
             b.m.scale = scale;
             return b;
@@ -6626,6 +6636,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
         switch (i->op) {
             case Op::GlobalAddr: {
                 Reg d = dest(i, STmp);
+                if (target_os_linux && mod_.indirect_linux_tls) {
+                    a_.rr({0xC7}, 0, d, true);
+                    out_.abs.push_back({u32(a_.here()), i32(i->imm), 0, false, true});
+                    a_.u32le(0);
+                    return finish(i, d);
+                }
                 a_.rm({0x8B}, d, tcb_self, true, false, tcb_prefix);
                 a_.rr({0x81}, 0, d, true);
                 out_.abs.push_back({u32(a_.here()), i32(i->imm), 0, false, true});
@@ -7938,12 +7954,22 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
         img.add_call(img.a.call(), exit_fn);
         return img.a.ud2();
     }
-    img.a.mov_r_i32(RDI, 0x1002);
-    img.a.byte(0xBE);
-    img.add_abs({u32(img.a.pos()), img.link.tcb, 0, false});
-    img.a.u32le(0);
-    img.a.mov_r_i32(RAX, 158);
-    img.a.syscall();
+    if (m.shared) {
+        img.a.push(RBP);
+        img.a.mov_rr(RBP, RSP, true);
+        if (m.global_init) img.add_call(img.a.call(), m.global_init);
+        img.a.pop(RBP);
+        img.a.ret();
+        return;
+    }
+    if (!m.indirect_linux_tls) {
+        img.a.mov_r_i32(RDI, 0x1002);
+        img.a.byte(0xBE);
+        img.add_abs({u32(img.a.pos()), img.link.tcb, 0, false});
+        img.a.u32le(0);
+        img.a.mov_r_i32(RAX, 158);
+        img.a.syscall();
+    }
     constexpr StringView gate = "__ftl_cpu_gate";
     for (Function* f : m.funcs)
         if (f->name.size() == gate.size() && f->name == gate && !f->is_runtime) {
@@ -8616,6 +8642,9 @@ void Executable::write(const char* path) {
     img.link.relocs.reserve(relocs);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
+    img.link.shared = opts_.shared;
+    img.link.install_name = opts_.install_name;
+    img.link.rpaths = opts_.rpaths;
     if (opts_.debug) {
         FuncDebug d;
         d.end = u32(img.a.code.size());
