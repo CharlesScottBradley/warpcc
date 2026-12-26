@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "backend/backend.h"
+#include "os/dyn_import.h"
 #include "front/libimage.h"
 #include "plugin/emit.h"
 #include "plugin/load.h"
@@ -218,9 +219,13 @@ struct Options {
     Vec<const char*> inputs;
     Vec<String> lib_dirs;
     Vec<String> rpaths;
+    Vec<String> framework_dirs;
+    Vec<String> frameworks;
+    Vec<Ftl::DynImport::DynLib> dyn_libs;
     Vec<String> exports;
     Vec<Pair<usize, String>> libs;
     String install_name;
+    String sysroot;
     String dep_file, dep_target;
     String output = Ftl::target_os_windows ? "a.exe" : "a.out";
     Vec<String> include_dirs;
@@ -830,7 +835,7 @@ bool takes_value(StringView a) {
         || a == "-isystem" || a == "-iquote" || a == "-idirafter" || a == "-D" || a == "-U" || a == "-include"
         || a == "--color" || a == "--colour" || a == "-Xlinker" || a == "-Xassembler" || a == "--param"
         || a == "--pgo-train" || a == "-install_name" || a == "-rpath"
-        || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot"));
+        || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot" || a == "-framework" || a == "-F"));
 }
 
 int asm_extension(StringView path) {
@@ -934,7 +939,10 @@ Options parse_args(int argc, char** argv) {
         else if (Ftl::target_os_macos && a == "-arch" && i + 1 < argc) {
             if (StringView(argv[++i]) != "arm64")
                 option_error("'-arch %s': this ftlc builds arm64 programs only", argv[i]);
-        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
+        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) o.sysroot = argv[++i];
+        else if (Ftl::target_os_macos && a == "-framework" && i + 1 < argc) o.frameworks.push_back(argv[++i]);
+        else if (Ftl::target_os_macos && a.starts_with("-F") && (a.size() > 2 || i + 1 < argc))
+            o.framework_dirs.push_back(a.size() > 2 ? a.substr(2) : String(argv[++i]));
         else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
             if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
@@ -1253,6 +1261,8 @@ Options parse_args(int argc, char** argv) {
         if (o.inputs.empty()) std::exit(0);
     }
     if (o.inputs.empty()) usage("no input files", nullptr, true);
+    Vec<const char*> kept_inputs;
+    Vec<Options::Lang> kept_langs;
     for (usize k = 0; k < o.inputs.size(); ++k) {
         StringView in = o.inputs[k];
         usize slash = in.rfind('/');
@@ -1261,9 +1271,19 @@ Options parse_args(int argc, char** argv) {
         if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
-        if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
-            Ftl::fatal("'%s': FTLC does not support shared libraries", o.inputs[k]);
+        if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib") || base.ends_with(".tbd"))) {
+            Ftl::DynImport::DynLib dl;
+            if (!Ftl::DynImport::load_dyn_lib(String(in), dl, Ftl::arch_info.arch == Ftl::Arch::A64))
+                Ftl::fatal("'%s': cannot read shared library symbols", o.inputs[k]);
+            o.dyn_libs.push_back(std::move(dl));
+            continue;
+        }
+        kept_inputs.push_back(o.inputs[k]);
+        kept_langs.push_back(o.input_langs[k]);
     }
+    o.inputs = std::move(kept_inputs);
+    o.input_langs = std::move(kept_langs);
+    if (o.inputs.empty()) usage("no source or object input files", nullptr, true);
     for (const String* out : {&o.output, &o.dep_file, &o.facts})
         if (struct stat os{}; (out != &o.output || o.output_set) && *out != "-" && !out->empty()
                               && stat(out->c_str(), &os) == 0 && !S_ISCHR(os.st_mode))
@@ -3135,6 +3155,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.shared;
     parse_setup.shared = opt.shared;
+    parse_setup.dyn_linux = !opt.dyn_libs.empty();
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3200,6 +3221,23 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
             return true;
         };
+        if (!opt.dyn_libs.empty()) {
+            UnorderedMap<String, String> dyn_sym_to_lib;
+            for (const auto& dl : opt.dyn_libs)
+                for (const String& sym : dl.symbols) dyn_sym_to_lib.try_emplace(sym, dl.install_name);
+            for (Func* f : prog.funcs) {
+                if (f->body || f->runtime || prog.host_names.contains(f)) continue;
+                StringView n = interner().name(f->name);
+                if (f->extern_c || f->c_linkage || !cxx) {
+                    if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                }
+                auto it = dyn_sym_to_lib.find(String(n));
+                if (it != dyn_sym_to_lib.end()) {
+                    prog.host_names[f][0] = interner().intern(it->second) + 1;
+                    prog.host_names[f][1] = interner().intern(it->first) + 1;
+                }
+            }
+        }
         if (opt.shared) {
             UnorderedSet<String> seen_exp;
             for (Func* f : prog.funcs) {
@@ -3852,12 +3890,32 @@ int compile_main(Options& opt) {
                 lib_paths[l] = std::move(p);
                 break;
             }
-        if (lib_paths[l].empty() && !runtime_library(name))
-            Ftl::fatal(
-                "-l%s: FTLC does not link prebuilt libraries (it builds a program and its dependencies from source): "
-                "add the library's sources to the command", name.c_str()
-            );
+        if (lib_paths[l].empty() && !runtime_library(name)) {
+            String dyn_p = Ftl::DynImport::find_dyn_lib(
+                name, opt.lib_dirs, Ftl::target_os_macos, Ftl::arch_info.arch == Ftl::Arch::A64, opt.sysroot);
+            if (!dyn_p.empty()) {
+                Ftl::DynImport::DynLib dl;
+                if (!Ftl::DynImport::load_dyn_lib(dyn_p, dl, Ftl::arch_info.arch == Ftl::Arch::A64))
+                    Ftl::fatal("-l%s: found '%s' but could not read its exported symbols", name.c_str(), dyn_p.c_str());
+                opt.dyn_libs.push_back(std::move(dl));
+                lib_paths[l] = std::move(dyn_p);
+            } else {
+                Ftl::fatal("-l%s: cannot find library (searched -L paths and system shared libraries)", name.c_str());
+            }
+        }
         libs_linked |= !lib_units[l].empty();
+    }
+    if constexpr (Ftl::target_os_macos) {
+        for (const String& fw : opt.frameworks) {
+            if (opt.assembly) break;
+            String fw_p = Ftl::DynImport::find_framework(fw, opt.framework_dirs, opt.sysroot);
+            if (fw_p.empty())
+                Ftl::fatal("-framework %s: cannot find framework", fw.c_str());
+            Ftl::DynImport::DynLib dl;
+            if (!Ftl::DynImport::load_dyn_lib(fw_p, dl, Ftl::arch_info.arch == Ftl::Arch::A64))
+                Ftl::fatal("-framework %s: found '%s' but could not read its exported symbols", fw.c_str(), fw_p.c_str());
+            opt.dyn_libs.push_back(std::move(dl));
+        }
     }
     if (opt.inputs.size() == 1 && !is_object_path(opt.input) && !libs_linked
         && input_lang(opt, opt.input) < Options::Lang::Asm)
