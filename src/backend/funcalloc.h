@@ -197,6 +197,9 @@ class FuncAlloc {
     }
 
     void build_intervals(const Vec<u64>& live_out) {
+        if constexpr (target_is_a64) {
+            if (opt_) need_block_freq();
+        }
         usize n = usize(f_.next_id), words = words_;
         if (intervals_.empty()) swap(intervals_, spare_intervals());
         if (intervals_.size() > n) intervals_.resize(n);
@@ -208,7 +211,7 @@ class FuncAlloc {
         for (usize bi = f_.blocks.size(); bi-- > 0;) {
             Block* b = f_.blocks[bi];
             i32 from = block_from_[b->id], to = block_to_[b->id];
-            f32 w = depth_weight(b->loop_depth);
+            f32 w = (target_is_a64 && opt_) ? reg_weight(b) : depth_weight(b->loop_depth);
             for (usize wd = 0; wd < words; ++wd)
                 for (u64 m = live_out[bi * words + wd]; m; m &= m - 1)
                     intervals_[live_val_[wd * 64 + __builtin_ctzll(m)]].add_range(from, to);
@@ -222,7 +225,8 @@ class FuncAlloc {
                         : t().calls(i)        ? pos_[i->id] + 1
                                               : pos_[i->id];
                     iv.set_from(at);
-                    iv.weight += i->op == Op::Const || i->op == Op::FConst ? w * 0.25f : w;
+                    iv.weight += (target_is_a64 ? t().cheap_remat(i) : (i->op == Op::Const || i->op == Op::FConst))
+                        ? w * 0.25f : w;
                     iv.allowed = t().allowed_regs(i->ty, cls);
                     t().def_hints(i, iv, b, k);
                 }
@@ -231,7 +235,7 @@ class FuncAlloc {
                     for (usize j = 0; j < i->ops.size(); ++j) {
                         Inst* o = i->ops[j];
                         if (t().folded(o->id)) continue;
-                        f32 ew = depth_weight(b->preds[j]->loop_depth);
+                        f32 ew = (target_is_a64 && opt_) ? reg_edge_weight(b->preds[j], b) : depth_weight(b->preds[j]->loop_depth);
                         LiveInterval& oi = intervals_[o->id];
                         oi.weight += t().cheap_remat(o) ? ew * 0.25f : ew;
                         oi.copy_weight += ew;
@@ -424,13 +428,14 @@ class FuncAlloc {
                 if (used_stamp[o->id] != gen) used_stamp[o->id] = gen, use_w[o->id] = 0;
                 use_w[o->id] += bw;
             };
+            if constexpr (target_is_a64) need_block_freq();
             for (Block* x : body) {
-                f32 bw = depth_weight(x->loop_depth);
+                f32 bw = target_is_a64 ? reg_weight(x) : depth_weight(x->loop_depth);
                 for (Inst* i : x->insts) {
                     if (i->op == Op::Phi) {
                         for (usize k = 0; k < i->ops.size(); ++k)
                             if (in_stamp[x->preds[k]->id] == gen)
-                                use(i->ops[k], depth_weight(x->preds[k]->loop_depth));
+                                use(i->ops[k], target_is_a64 ? reg_edge_weight(x->preds[k], x) : depth_weight(x->preds[k]->loop_depth));
                             else use(i->ops[k], 0);
                     } else if (!t().folded(i->id)) {
                         t().for_each_use(i, [&](Inst* o) { use(o, bw); });
@@ -447,6 +452,12 @@ class FuncAlloc {
             Vec<LiveRange> lr = region_ranges(body);
             int depth_out = max(h->loop_depth - 1, 0);
             f32 w = 2.0f * depth_weight(depth_out);
+            if constexpr (target_is_a64) {
+                f32 entry_f = 0;
+                for (Block* p : h->preds)
+                    if (in_stamp[p->id] != gen) entry_f = max(entry_f, reg_weight(p));
+                if (entry_f > 0) w = 2.0f * entry_f;
+            }
             for_each_live_in(h, [&](usize v) {
                 if (v >= n || (cover_stamp[v] == gen && enclosing[v] < 0)) return;
                 if (!intervals_[v].allowed || intervals_[v].empty() || !inst_of_[v]) return;
@@ -508,13 +519,19 @@ class FuncAlloc {
             Block* b = f_.blocks[k ? k - 1 : 0];
             if (b->loop_depth > 0 && !seed[b->id]) seed[b->id] = 2, any = true;
         }
+        if constexpr (target_is_a64) {
+            if (n_spills_ > 0) {
+                for (Block* b : f_.blocks)
+                    if (b->cold && b->loop_depth > 0 && !seed[b->id]) seed[b->id] = 1, any = true;
+            }
+        }
         if (!any) return false;
         Vec<Block*>& headers = loop_headers_;
         Vec<Vec<Block*>>& bodies = loop_bodies_;
         if (!loops_found_) headers.clear(), bodies.clear(), find_loops(headers, bodies), loops_found_ = true;
         if (headers.empty()) return false;
         Vec<u8> in_body(nb, 0), in_region(nb, 0);
-        auto cold = [&](Block* b) { return b->loop_freq <= 0.2f; };
+        auto cold = [&](Block* b) { return b->loop_freq <= 0.2f || (target_is_a64 && b->cold); };
         usize first_child = intervals_.size();
         Vec<u32> covered(n, 0), used(n, 0);
         Vec<f32> use_w(n, 0);
@@ -552,8 +569,8 @@ class FuncAlloc {
                     use_w[o->id] += bw;
                 };
                 for (Block* x : region) {
-                    f32 bw =
-                        depth_weight(x->loop_depth) * max(x->loop_freq, 0.0625f);
+                    f32 bw = target_is_a64 ? block_freq(x)
+                                           : depth_weight(x->loop_depth) * max(x->loop_freq, 0.0625f);
                     for (Inst* i : x->insts)
                         if (i->op == Op::Phi) {
                             for (usize k = 0; k < i->ops.size(); ++k)
@@ -885,6 +902,17 @@ class FuncAlloc {
         if (s->loop_depth >= p->loop_depth) return f * succ_share(f_, p, s);
         return f / depth_weight(min(p->loop_depth - s->loop_depth, 6));
     }
+    f32 reg_weight(const Block* b) const {
+        f32 dw = depth_weight(b->loop_depth);
+        if (b->cold || b->loop_freq < 0.02f) return max(dw * b->loop_freq, 1.0f / 64);
+        return dw * max(b->loop_freq, 0.25f);
+    }
+    f32 reg_edge_weight(const Block* p, const Block* s) {
+        need_block_freq();
+        f32 f = reg_weight(p);
+        if (s->loop_depth >= p->loop_depth) return f * succ_share(f_, p, s);
+        return f / depth_weight(min(p->loop_depth - s->loop_depth, 6));
+    }
 
     void build_split_info(int stage) {
         usize nb = f_.blocks.size();
@@ -999,7 +1027,8 @@ class FuncAlloc {
         need_block_freq();
         usize k = 0;
         for (Block* b : f_.blocks) {
-            f32 f = max(b->loop_freq, 0.0625f) * depth_weight(b->loop_depth);
+            f32 f = target_is_a64 ? block_freq(b)
+                                  : max(b->loop_freq, 0.0625f) * depth_weight(b->loop_depth);
             while (k < call_positions_.size() && call_positions_[k] < block_from_[b->id]) ++k;
             for (; k < call_positions_.size() && call_positions_[k] < block_to_[b->id]; ++k) {
                 call_freq_[k] = f;
@@ -1074,16 +1103,32 @@ class FuncAlloc {
             if (outside != 1 || P->succs.size() != 1 || !P->terminator() || P->terminator()->op != Op::Br) continue;
             if (t().table_target(headers[li]->id)) continue;
             pre[li] = P;
+            if constexpr (target_is_a64) need_block_freq();
             for (Block* x : bodies[li]) {
-                f32 bw = depth_weight(x->loop_depth);
+                f32 bw = target_is_a64 ? reg_weight(x) : depth_weight(x->loop_depth);
                 for (Inst* i : x->insts) {
                     if (t().folded(i->id) || i->op == Op::Phi || i->op == Op::Arg) continue;
-                    t().for_each_use(i, [&](Inst* o) {
-                        if (spilled_at(o, x) && o->block && !in[o->block->id]) {
-                            if (w[o->id] == 0) touched.push_back(o->id);
-                            w[o->id] += bw;
-                        }
-                    });
+                    if constexpr (target_is_a64) {
+                        t().for_each_promote_use(i, [&](Inst*, Inst* o) {
+                            if (o->block && !in[o->block->id] && inst_of_[o->id]) {
+                                if (spilled_at(o, x)) {
+                                    if (w[o->id] == 0) touched.push_back(o->id);
+                                    w[o->id] += bw * 3.0f;
+                                } else if (t().hoistable_remat(o) && (!any_split_ || loc_at(o->id, x) < 0)) {
+                                    if (w[o->id] == 0) touched.push_back(o->id);
+                                    f32 mult = (o->op == Op::Const || o->op == Op::FConst) ? 2.0f : 1.0f;
+                                    w[o->id] += bw * mult;
+                                }
+                            }
+                        });
+                    } else {
+                        t().for_each_use(i, [&](Inst* o) {
+                            if (spilled_at(o, x) && o->block && !in[o->block->id]) {
+                                if (w[o->id] == 0) touched.push_back(o->id);
+                                w[o->id] += bw;
+                            }
+                        });
+                    }
                 }
             }
             sort(touched);

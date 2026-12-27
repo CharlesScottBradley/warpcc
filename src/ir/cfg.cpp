@@ -630,16 +630,25 @@ void compute_loop_depth_now(Function& f) {
 namespace {
 [[maybe_unused]] bool unlikely_block(const Block* b) { return b->cold || (!b->insts.empty() && b->insts.back()->op == Op::Unreachable); }
 [[maybe_unused]] f32 branch_weight(const Block* s) {
-    if (unlikely_block(s)) return 1.0f / 16;
+    constexpr f32 cold_w = target_is_a64 ? (1.0f / 64) : (1.0f / 16);
+    if (unlikely_block(s)) return cold_w;
     if (s->hint_cold) return 0.625f;
     const Block* tgt = s;
     if (tgt->insts.size() == 1 && tgt->insts[0]->op == Op::Br && tgt->succs.size() == 1) tgt = tgt->succs[0];
-    if (unlikely_block(tgt)) return 1.0f / 16;
+    if (unlikely_block(tgt)) return cold_w;
     const Inst* t = tgt->terminator();
     if (t && t->op == Op::Ret && tgt->preds.size() == 1) return 0.25f;
     if (tgt->succs.size() == 1 && tgt->succs[0]->preds.size() >= 2
-        && any_of(tgt->insts, [](const Inst* i) { return !i->dead && i->op == Op::Call; }))
+        && any_of(tgt->insts, [](const Inst* i) { return !i->dead && i->op == Op::Call; })) {
+        if constexpr (target_is_a64) {
+            if (any_of(tgt->insts, [](const Inst* i) {
+                    return !i->dead && i->op == Op::Call && i->callee
+                        && (i->callee->grows || (i->callee->attrs & FnAttr::Cold));
+                }))
+                return cold_w;
+        }
         return 0.125f;
+    }
     return 1.0f;
 }
 f32 opcode_weight(const Block* b, usize j) {
@@ -737,7 +746,10 @@ void compute_block_freq(Function& f) {
         }
     }
     for (Block* b : f.blocks)
-        if (!done[b->id]) b->loop_freq = 1, b->freq = depth_weight(b->loop_depth);
+        if (!done[b->id]) {
+            b->loop_freq = (target_is_a64 && b->cold) ? (1.0f / 64) : 1.0f;
+            b->freq = depth_weight(b->loop_depth) * b->loop_freq;
+        }
 }
 
 }

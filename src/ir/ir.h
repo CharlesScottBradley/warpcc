@@ -770,6 +770,8 @@ struct AsmFix {
     char kind;
 };
 
+enum class FpContract : u8 { Off = 0, On = 1, Fast = 2 };
+
 struct Module {
     Vec<Function*> funcs;
     Unique<UnorderedMap<const Function*, Vec<AsmFix>>> asm_fixes;
@@ -798,6 +800,7 @@ struct Module {
     bool gnu_vectors = false;
     bool reactor = false;
     bool indirect_linux_tls = false;
+    FpContract fp_contract = FpContract::Off;
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;

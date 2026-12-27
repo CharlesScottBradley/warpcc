@@ -172,6 +172,27 @@ int main(int argc, char** argv) {
     steps.push_back({"run_warpdb_plugins_test",
                      "./tests_warpcc/test_warpdb_plugins " + cc});
 
+    // --- Piece 7: Frequency-Weighted RegAlloc & -ffp-contract=on|off Scalar FMA ---
+    steps.push_back({"build_a64_regfreq_fma_off",
+                     cc + " -std=c++23 -O3 " + (macos ? "" : "-g ") + "tests_warpcc/test_a64_regfreq_fma.cpp -o tests_warpcc/test_a64_regfreq_fma_off"});
+    steps.push_back({"run_a64_regfreq_fma_off",
+                     "./tests_warpcc/test_a64_regfreq_fma_off"});
+    steps.push_back({"diff_opt_a64_regfreq_fma_off",
+                     cc + " --diff-opt -std=c++23 tests_warpcc/test_a64_regfreq_fma.cpp < /dev/null"});
+    steps.push_back({"build_a64_regfreq_fma_on",
+                     cc + " -std=c++23 -O3 -ffp-contract=on " + (macos ? "" : "-g ") + "tests_warpcc/test_a64_regfreq_fma.cpp -o tests_warpcc/test_a64_regfreq_fma_on"});
+    steps.push_back({"verify_a64_fma_asm",
+                     "python3 -c \"import re, subprocess; "
+                     "r_off = subprocess.check_output(['./tests_warpcc/test_a64_regfreq_fma_off'], text=True); "
+                     "r_on = subprocess.check_output(['./tests_warpcc/test_a64_regfreq_fma_on'], text=True); "
+                     "assert 'contracted=0' in r_off and 'contracted=1' in r_on, f'unexpected: {r_off} / {r_on}'; "
+                     "d = subprocess.check_output(['" + std::string(macos ? "otool', '-tv" : "objdump', '-d")
+                     + "', './tests_warpcc/test_a64_regfreq_fma_on'], text=True); "
+                     "need = ['fmadd', 'fmsub', 'fnmadd', 'fnmsub', 'bics']; "
+                     "miss = [m for m in need if not re.search(r'\\t' + m + r'\\s', d)]; "
+                     "assert not miss, f'missing A64 ops: {miss}'; "
+                     "print('A64_FMA_ASM PASS (all 4 scalar FMA ops + bics + strict off parity verified)')\""});
+
     int passed = 0;
     for (const auto& s : steps) {
         if (run_cmd(s.cmd) != 0) {

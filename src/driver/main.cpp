@@ -256,6 +256,7 @@ struct Options {
     Tri contracts_on = Tri::Default;
     u8 contracts = Ftl::ContractEnforce;
     Tri x87_long_double = Tri::Default;
+    Ftl::IR::FpContract fp_contract = Ftl::IR::FpContract::Off;
     u8 pic = 0, pie = 0;
     bool reactor = false;
     bool shared = false;
@@ -801,7 +802,7 @@ constexpr AcceptedOption accepted_f_options[] = {
     {"-f[no-]prefetch-loop-arrays"}, {"-f[no-]peel-loops"}, {"-fvect-cost-model=*"}, {"-fsimd-cost-model=*"},
     {"-ftemplate-depth=*"}, {"-fconstexpr-depth=*"}, {"-fconstexpr-ops-limit=*"},
     {"-f[no-]fast-math"}, {"-f[no-]finite-math-only"}, {"-f[no-]signed-zeros"}, {"-f[no-]associative-math"},
-    {"-f[no-]reciprocal-math"}, {"-f[no-]unsafe-math-optimizations"}, {"-f[no-]math-errno"}, {"-ffp-contract=*"},
+    {"-f[no-]reciprocal-math"}, {"-f[no-]unsafe-math-optimizations"}, {"-f[no-]math-errno"},
     {"-f[no-]trapping-math"}, {"-fexcess-precision=*"},
     {"-f[no-]exceptions"}, {"-f[no-]rtti"}, {"-f[no-]asynchronous-unwind-tables"}, {"-f[no-]unwind-tables"},
     {"-f[no-]threadsafe-statics"}, {"-fconcepts"}, {"-fcoroutines"}, {"-fno-short-enums"}, {"-fhosted"},
@@ -1042,6 +1043,13 @@ Options parse_args(int argc, char** argv) {
             Ftl::Backend::windows_gui = a == "-mwindows";
         else if (a == "-fx87-long-double" || a == "-fno-x87-long-double")
             o.x87_long_double = a == "-fx87-long-double" ? Options::Tri::On : Options::Tri::Off;
+        else if (constexpr StringView flag = "-ffp-contract="; a.starts_with(flag)) {
+            StringView mode = StringView(a).substr(flag.size());
+            if (mode == "off") o.fp_contract = Ftl::IR::FpContract::Off;
+            else if (mode == "on") o.fp_contract = Ftl::IR::FpContract::On;
+            else if (mode == "fast") o.fp_contract = Ftl::IR::FpContract::Fast;
+            else option_error("'%s': expected off, on, or fast", a.c_str());
+        }
         else if (a == "-fcontracts" || a == "-fno-contracts")
             o.contracts_on = a == "-fcontracts" ? Options::Tri::On : Options::Tri::Off;
         else if (constexpr StringView flag = "-fcontract-evaluation-semantic="; a.starts_with(flag)) {
@@ -3407,6 +3415,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Ftl::popcnt_insn = mod.popcnt;
     mod.isa = opt.isa | (mod.popcnt ? Popcnt : 0);
     mod.fma = (opt.isa & Fma) != 0;
+    mod.fp_contract = opt.fp_contract;
     Backend::CodegenOptions co;
     co.optimize = opt.opt_level > 0;
     co.isa = opt.isa;
