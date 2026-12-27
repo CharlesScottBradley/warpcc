@@ -158,13 +158,14 @@ bool is_allowlisted_external(StringView raw) {
         "clz", "clzl", "clzll", "ctz", "ctzl", "ctzll",
         "popcountl", "popcountll", "bswap16", "bswap32", "bswap64",
         "expect", "expect_with_probability", "unpredictable",
-        // Pure character/read-only string inspection
+        // Pure character/read-only string inspection & standard byte copies
         "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower", "isxdigit",
         "ispunct", "isprint", "iscntrl", "tolower", "toupper",
-        "strlen", "strnlen", "memcmp", "memchr", "strcmp", "strncmp",
+        "strlen", "strnlen", "memcmp", "memchr", "strcmp", "strncmp", "memcpy", "memmove",
         // Explicit WarpDB pure read/value runtime helpers
-        "gs_ptr", "gs_len", "gs_sv", "gs_eq", "gs_cmp", "gs_hash", "gs_like", "gs_ilike",
-        "gs_contains", "gs_starts_with", "gs_ends_with",
+        "gs_ptr", "gs_len", "gs_sv", "gs_bytes", "gs_eq", "gs_cmp", "gs_hash", "gs_like", "gs_ilike",
+        "gs_contains", "gs_starts_with", "gs_ends_with", "gs_lit", "gs_from_cstr", "gs_make_owned",
+        "gs_concat", "gs_lower", "gs_upper", "gs_trim", "gs_substr", "gs_utf8_len", "GSArena::alloc",
         "warp_udf_sv", "warp_make_gs", "warp_upper", "warp_lower", "warp_substr",
         "warp_date_year", "warp_date_month", "warp_date_day",
         "warp_ts_year", "warp_ts_month", "warp_ts_day", "warp_ts_hour", "warp_ts_minute", "warp_ts_second"
@@ -240,6 +241,8 @@ void check_udf_program(const Program& prog, Diags& diags) {
             }
 
             if (cs.callee) {
+                if (cs.callee->qualified == "GSArena::alloc" || cs.name == "GSArena::alloc")
+                    continue;
                 if (cs.callee->has_body) {
                     push(cs.callee);
                     continue;

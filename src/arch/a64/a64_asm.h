@@ -239,6 +239,15 @@ inline u32 fcsel(u32 dbl, u32 rd, u32 rn, u32 rm, Cond c) {
 inline u32 fmadd(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
     return 0x1F000000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
 }
+inline u32 fmsub(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
+    return 0x1F008000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
+}
+inline u32 fnmadd(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
+    return 0x1F200000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
+}
+inline u32 fnmsub(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
+    return 0x1F208000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
+}
 inline u32 scvtf(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E220000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
 inline u32 ucvtf(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E230000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
 inline u32 fcvtzs(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E380000u | sf << 31 | dbl << 22 | rn << 5 | rd; }

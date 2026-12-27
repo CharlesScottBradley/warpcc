@@ -186,6 +186,14 @@ int main(int argc, char** argv) {
         {"movi",   vmovi_16b(1, 0xFF), 0x4f07e7e1u},
         {"ld1",    vld1(2, 1, 2), 0x4c407841u},
         {"st1",    vst1(2, 1, 2), 0x4c007841u},
+        {"fmadd.s",  fmadd(0, 1, 2, 3, 4), 0x1f031041u},
+        {"fmadd.d",  fmadd(1, 1, 2, 3, 4), 0x1f431041u},
+        {"fmsub.s",  fmsub(0, 1, 2, 3, 4), 0x1f039041u},
+        {"fmsub.d",  fmsub(1, 1, 2, 3, 4), 0x1f439041u},
+        {"fnmadd.s", fnmadd(0, 1, 2, 3, 4), 0x1f231041u},
+        {"fnmadd.d", fnmadd(1, 1, 2, 3, 4), 0x1f631041u},
+        {"fnmsub.s", fnmsub(0, 1, 2, 3, 4), 0x1f239041u},
+        {"fnmsub.d", fnmsub(1, 1, 2, 3, 4), 0x1f639041u},
     };
     if (argc > 2 && std::strcmp(argv[1], "--dump") == 0) {
         FILE* f = std::fopen(argv[2], "wb");

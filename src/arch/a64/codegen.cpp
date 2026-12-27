@@ -128,6 +128,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     Vec<u8> carry_use_;
     Vec<Inst*> carry_hi_;
     Vec<u8> sign_shift_;
+    Vec<u8> fp_fma_;
     Vec<Fix> fixes_;
     Vec<usize> block_pos_;
     Vec<i64> alloca_off_;
@@ -153,6 +154,30 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Fold s = skip_[o->id];
             if (s == Fold::None) fn(i, o);
             else if (reads_operands(s)) for_each_use_by(o, fn);
+        }
+    }
+    bool hoistable_remat(const Inst* o) const {
+        if (usize(o->id) >= remat_.size() || skip_[o->id] != Fold::Remat || remat_[o->id] != RematValue) return false;
+        if (o->op == Op::Const) return !cheap_remat(o);
+        if (o->op == Op::FConst || o->op == Op::StrAddr || o->op == Op::Alloca) return true;
+        if (o->op == Op::GlobalAddr) return !tls_global(o);
+        return false;
+    }
+    template <class F>
+    void for_each_promote_use(Inst* i, F&& fn) {
+        if (i->op == Op::CallHi) return;
+        for (Inst* o : i->ops) {
+            Fold s = skip_[o->id];
+            if (s == Fold::None) fn(i, o);
+            else if (s == Fold::Remat) {
+                if (o->op == Op::Alloca && (i->op == Op::Load || i->op == Op::Store
+                    || (i->op == Op::Add && i->ops.size() == 2 && i->ops[1]->op == Op::Const)))
+                    continue;
+                if (o->op == Op::Const && imm_use(i, o)) continue;
+                fn(i, o);
+            } else if (reads_operands(s)) {
+                for_each_promote_use(o, fn);
+            }
         }
     }
     static bool is_inline_asm_op(const Inst* i) {
@@ -257,7 +282,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static bool table_touch(const Block*) { return false; }
     static constexpr bool follow_outer_part = true;
     static bool rematerializable(const Inst* i) {
-        return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr;
+        return i->op == Op::Const || i->op == Op::FConst || i->op == Op::GlobalAddr || i->op == Op::StrAddr
+            || i->op == Op::Alloca;
     }
     enum RematKind : u8 { RematValue = 1, RematChild = 2 };
     void finish_allocation() {
@@ -454,11 +480,62 @@ class FuncGen : public FuncAlloc<FuncGen> {
             number_dominators(f_);
             compute_loop_depth(f_);
             f_.blocks = std::move(layout);
+            f_.cfg_changed();
+            bool g_rebase = false, g_count = false, g_or = false, g_xor = false, g_widen = false;
+            bool g_cold_call = false;
+            for (Block* b : f_.blocks)
+                for (const Inst* i : b->insts) switch (i->op) {
+                    case Op::Add:
+                        g_rebase |= i->ty == Ty::I64 && i->ops[1]->op == Op::Const && i->ops[0]->op == Op::Phi
+                                    && i->ops[0]->block->loop_depth > 0;
+                        break;
+                    case Op::Sub: g_count |= b->loop_depth > 0 && i->ty == Ty::I64 && !i->ops[1]->is_const(); break;
+                    case Op::Or: g_or |= i->ops[0]->op == Op::Shl || i->ops[1]->op == Op::Shl; break;
+                    case Op::Xor: g_xor |= i->ops[0]->op == Op::And || i->ops[1]->op == Op::And; break;
+                    case Op::SExt: case Op::Shl: case Op::Mul:
+                        g_widen |= i->ty == Ty::I64 && !i->ops.empty() && i->ops[0]->op == Op::Shl;
+                        break;
+                    case Op::Call:
+                        g_cold_call |= (b->hint_cold && b->loop_depth > 0)
+                            || (i->callee && ((i->callee->attrs & FnAttr::Cold) || (b->loop_depth > 0 && i->callee->grows)));
+                        break;
+                    default: break;
+                }
+            if (g_rebase) rebase_on_increment(f_);
+            if (g_count) count_from_start(f_);
+            if (g_or) disjoint_ors_as_adds(f_);
+            if (g_xor) xors_of_ands_as_andn(f_);
+            if (g_widen) widen_scaled_int_indexes(f_);
+            auto cold_self = [&](Block* b) {
+                bool loop_call = b->hint_cold && b->loop_depth > 0;
+                return b->cold || (!b->insts.empty() && b->insts.back()->op == Op::Unreachable)
+                    || (g_cold_call && any_of(b->insts, [&](const Inst* i) {
+                           return i->op == Op::Call
+                               && (loop_call || (i->callee && ((i->callee->attrs & FnAttr::Cold)
+                                                               || (b->loop_depth > 0 && i->callee->grows))));
+                       }));
+            };
+            auto cold = [&](Block* b) {
+                return cold_self(b)
+                    || (b->insts.size() == 1 && b->preds.size() == 1 && b->insts[0]->op == Op::Br && cold_self(b->preds[0]));
+            };
+            auto placement = [&](Block* b) {
+                if (cold(b)) return 3;
+                Inst* t = b->terminator();
+                bool exit = t && t->op == Op::Ret && b->loop_depth == 0 && b->preds.size() == 1
+                    && b->preds[0]->succs.size() == 2 && !(measured_share(f_, b->preds[0], b) > 0.5f);
+                return exit ? 1 + b->hint_cold : 0;
+            };
+            Vec<Pair<int, Block*>> order;
+            for (usize k = 1; k < f_.blocks.size(); ++k) order.push_back({placement(f_.blocks[k]), f_.blocks[k]});
+            stable_sort(order, [](const auto& x, const auto& y) { return x.first < y.first; });
+            for (usize k = 1; k < f_.blocks.size(); ++k) f_.blocks[k] = order[k - 1].second;
         }
         number_blocks(f_);
         place_call_hi_insts(f_);
         f_.cfg_changed();
         if (optimized_) {
+            if (IR::verify_memos()) [[unlikely]] number_dominators(f_);
             compute_block_freq(f_);
             place_constants();
         }
@@ -610,6 +687,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         carry_use_.assign(n, 0);
         carry_hi_.assign(n, nullptr);
         sign_shift_.assign(n, 0);
+        fp_fma_.assign(n, 0);
         uses_.build(f_);
         alloca_off_.assign(n, 0);
         auto indexed = [&](const Inst* a) {
@@ -956,8 +1034,21 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     bool neg = u->op == Op::Neg || (u->op == Op::Sub && u->ops[0]->is_const(0) && u->ops[1] == i);
                     bool bit = neg && (i->ops[0]->is_const(1) || i->ops[1]->is_const(1))
                         && (plain(z) || (skip_[z->id] == Fold::Operand && (z->op == Op::Shr || z->op == Op::Sar)));
-                    if (bit || ((u->op == Op::Eq || u->op == Op::Ne) && u->ops[0] == i && u->ops[1]->is_const(0) && !ccmp_[u->id]
-                                && plain(i->ops[0]) && plain(i->ops[1])))
+                    bool sh_mask = false;
+                    if ((u->op == Op::Shl || u->op == Op::Shr || u->op == Op::Sar || u->op == Op::Rotl)
+                        && u->ops[1] == i && u->ops[0] != i && u->ty == i->ty && skip_[u->id] == Fold::None) {
+                        i64 want = u->ty == Ty::I64 ? 63 : 31;
+                        Inst* c = i->ops[0]->is_const(want) ? i->ops[0] : i->ops[1]->is_const(want) ? i->ops[1] : nullptr;
+                        Inst* v = c ? i->ops[c == i->ops[0] ? 1 : 0] : nullptr;
+                        if (c && v && skip_[c->id] == Fold::Remat && plain(v)) sh_mask = true;
+                    }
+                    bool bics = (u->op == Op::Eq || u->op == Op::Ne) && !ccmp_[u->id]
+                        && plain(i->ops[0]) && plain(i->ops[1])
+                        && ((u->ops[0] == i && (u->ops[1] == i->ops[0] || u->ops[1] == i->ops[1]))
+                            || (u->ops[1] == i && (u->ops[0] == i->ops[0] || u->ops[0] == i->ops[1])));
+                    if (bit || sh_mask || bics
+                        || ((u->op == Op::Eq || u->op == Op::Ne) && u->ops[0] == i && u->ops[1]->is_const(0) && !ccmp_[u->id]
+                            && plain(i->ops[0]) && plain(i->ops[1])))
                         fold_reader(i, Fold::Operand);
                     continue;
                 }
@@ -976,6 +1067,43 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     && (i->ops[0]->op == Op::SExt || i->ops[0]->op == Op::ZExt) && sole_use(i->ops[0], b))
                     fold_reader(i->ops[0], Fold::Operand);
             }
+        // Scalar FP contraction (-ffp-contract=on|fast): fuse FMul + FAdd/FSub (+ FNeg) into fmadd/fmsub/fnmsub/fnmadd.
+        if (optimized_ && mod_.fp_contract != IR::FpContract::Off && fma_of(mod_.isa, f_)) {
+            for (Block* b : f_.blocks)
+                for (Inst* u : b->insts) {
+                    if (u->dead || skip_[u->id] != Fold::None || !is_fp(u->ty)) continue;
+                    if (u->op == Op::FAdd && u->ops.size() == 2 && u->ops[0] != u->ops[1]) {
+                        for (int mi = 0; mi < 2; ++mi) {
+                            Inst* m = u->ops[mi];
+                            Inst* c = u->ops[1 - mi];
+                            if (m->op == Op::FMul && m->ty == u->ty && sole_use(m, b)
+                                && plain(m->ops[0]) && plain(m->ops[1]) && plain(c)) {
+                                fold_reader(m, Fold::Operand);
+                                fp_fma_[u->id] = 1;  // fmadd: c + a*b
+                                break;
+                            }
+                        }
+                    } else if (u->op == Op::FSub && u->ops.size() == 2 && u->ops[0] != u->ops[1]) {
+                        Inst* lhs = u->ops[0];
+                        Inst* rhs = u->ops[1];
+                        if (rhs->op == Op::FMul && rhs->ty == u->ty && sole_use(rhs, b)
+                            && plain(rhs->ops[0]) && plain(rhs->ops[1]) && plain(lhs)) {
+                            fold_reader(rhs, Fold::Operand);
+                            fp_fma_[u->id] = 2;  // fmsub: lhs - a*b
+                        } else if (lhs->op == Op::FMul && lhs->ty == u->ty && sole_use(lhs, b)
+                                   && plain(lhs->ops[0]) && plain(lhs->ops[1]) && plain(rhs)) {
+                            fold_reader(lhs, Fold::Operand);
+                            fp_fma_[u->id] = 3;  // fnmsub: a*b - rhs
+                        }
+                    } else if (u->op == Op::FNeg && u->ops.size() == 1) {
+                        Inst* x = u->ops[0];
+                        if (x->op == Op::FAdd && x->ty == u->ty && fp_fma_[x->id] == 1 && sole_use(x, b)) {
+                            fold_reader(x, Fold::Operand);
+                            fp_fma_[u->id] = 4;  // fnmadd: -(c + a*b)
+                        }
+                    }
+                }
+        }
         compute_positions();
         build_intervals(compute_live_out());
     }
@@ -1332,11 +1460,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(zero ? fcmp(d, a, 0) | 8 : fcmp(d, a, b));
             return cond_of(c->op);
         }
-        if (skip_[x->id] == Fold::Operand) {
+        if (skip_[x->id] == Fold::Operand || skip_[y->id] == Fold::Operand) {
+            if (skip_[y->id] == Fold::Operand) swap(x, y);
             Inst* a = x->ops[0];
             Inst* b = x->ops[1];
-            if (a->op == Op::Const) swap(a, b);
             u32 sf = sf_of(x->ty);
+            if (y == a || y == b) {
+                Inst* other = (y == a) ? b : a;
+                u32 ry = R(y, S0);
+                a_.ins(logic_reg(Logic::Ands, sf, ZR, ry, R(other, S1), true));
+                return cond_of(c->op);
+            }
+            if (a->op == Op::Const) swap(a, b);
             i32 n = b->op == Op::Const ? bitmask_imm(u64(b->imm), sf) : -1;
             u32 ra = R(a, S0);
             a_.ins(n >= 0 ? logic_imm(Logic::Ands, sf, ZR, ra, u32(n)) : logic_reg(Logic::Ands, sf, ZR, ra, R(b, S1)));
@@ -1552,7 +1687,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Inst* x = a->ops[1];
         bool konst = x->op == Op::Const && skip_[x->id] == Fold::Remat;
         if (konst && paged(base)) return page(base, x->imm);
-        Addr r = base->op == Op::Alloca && skip_[base->id] == Fold::Remat ? Addr{SP, alloca_off_[base->id]} : Addr{Rn(base, S1)};
+        Addr r = (konst && base->op == Op::Alloca && skip_[base->id] == Fold::Remat)
+            ? Addr{SP, alloca_off_[base->id]}
+            : Addr{Rn(base, S1)};
         if (konst) {
             r.off += x->imm;
             return r;
@@ -1656,7 +1793,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 return done(i, d);
             }
         }
-        if (skip_[y->id] == Fold::Operand) {
+        if ((i->op == Op::Shl || i->op == Op::Shr || i->op == Op::Sar || i->op == Op::Rotl)
+            && skip_[y->id] == Fold::Operand && y->op == Op::And) {
+            i64 want = sf ? 63 : 31;
+            y = y->ops[y->ops[0]->is_const(want) ? 1 : 0];
+        } else if (skip_[y->id] == Fold::Operand) {
             Inst* z = y->op == Op::Not || y->op == Op::SExt || y->op == Op::ZExt ? y : y->ops[0];
             if (skip_[z->id] == Fold::Operand && (z->op == Op::SExt || z->op == Op::ZExt)) {
                 u32 rx = Rn(x, S0), rz = R(z->ops[0], S1), k = z == y ? 0 : u32(y->ops[1]->imm);
@@ -2752,6 +2893,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::FSub:
             case Op::FMul:
             case Op::FDiv: {
+                if (u8 fk = fp_fma_[i->id]) {
+                    u32 d = D(i, FS0);
+                    Inst* m = (fk == 1) ? (skip_[x->id] == Fold::Operand ? x : i->ops[1])
+                                        : (fk == 2 ? i->ops[1] : x);
+                    Inst* c = (m == x) ? i->ops[1] : x;
+                    u32 a = F(m->ops[0], FS0), b = F(m->ops[1], FS1), ra = F(c, FS2);
+                    u32 dbl = dbl_of(i->ty);
+                    a_.ins(fk == 1 ? fmadd(dbl, d, a, b, ra) : fk == 2 ? fmsub(dbl, d, a, b, ra) : fnmsub(dbl, d, a, b, ra));
+                    return done(i, d);
+                }
                 u32 d = D(i, FS0), a = F(x, FS0), b = F(i->ops[1], FS1);
                 FBin op = i->op == Op::FAdd ? FBin::Add : i->op == Op::FSub ? FBin::Sub : i->op == Op::FMul ? FBin::Mul : FBin::Div;
                 a_.ins(fbin(op, dbl_of(i->ty), d, a, b));
@@ -2773,6 +2924,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::FSqrt:
             case Op::FAbs:
             case Op::FRound: {
+                if (i->op == Op::FNeg && fp_fma_[i->id] == 4) {
+                    u32 d = D(i, FS0);
+                    Inst* fa = x;
+                    Inst* m = skip_[fa->ops[0]->id] == Fold::Operand ? fa->ops[0] : fa->ops[1];
+                    Inst* c = (m == fa->ops[0]) ? fa->ops[1] : fa->ops[0];
+                    u32 a = F(m->ops[0], FS0), b = F(m->ops[1], FS1), ra = F(c, FS2);
+                    a_.ins(fnmadd(dbl_of(i->ty), d, a, b, ra));
+                    return done(i, d);
+                }
                 FpUnary op = FpUnary::Neg;
                 if (i->op == Op::FSqrt) op = FpUnary::Sqrt;
                 else if (i->op == Op::FAbs) op = FpUnary::Abs;
@@ -2899,7 +3059,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (auto& [v, c] : region_children_[sl]) fn(usize(v), loc_[c]);
     }
     void load_promoted(const Vec<Pair<i32, i8>>& loads) {
-        for (auto& [v, r] : loads) move(r, home_loc_[v], inst_of_[v]);
+        for (auto& [v, r] : loads)
+            move(r, (usize(v) < remat_.size() && remat_[v] == RematValue) ? no_loc : home_loc_[v], inst_of_[v]);
     }
     void store_def_slot(const Inst* i) {
         if (i32 s = def_slot_[i->id], l = loc_[i->id]; s != no_loc && l >= 0) move(s, l, i);
@@ -2942,7 +3103,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             });
             if (moves_at_entry(b)) edge_moves(b->preds[0], b, false);
             if (!block_segs_.empty())
-                for (auto& [v, r] : block_segs_[b->id]) loop_slot_[v] = loc_[v], loc_[v] = r;
+                for (auto& [v, r] : block_segs_[b->id]) {
+                    loop_slot_[v] = loc_[v];
+                    loc_[v] = r;
+                    if (usize(v) < remat_.size() && remat_[v]) skip_[v] = Fold::None;
+                }
             if (!entry_loads_.empty()) load_promoted(entry_loads_[b->id]);
             if (any_def_slot_)
                 for (const Inst* i : b->insts)
@@ -2957,7 +3122,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (segs) segments_after(i);
             }
             if (!block_segs_.empty())
-                for (auto& [v, r] : block_segs_[b->id]) loc_[v] = loop_slot_[v];
+                for (auto& [v, r] : block_segs_[b->id]) {
+                    loc_[v] = loop_slot_[v];
+                    if (usize(v) < remat_.size() && remat_[v])
+                        skip_[v] = loc_[v] < 0 ? Fold::Remat : Fold::None;
+                }
             for_each_child(b, [&](usize v, i32) {
                 loc_[v] = split_home_[v];
                 if (remat_[v]) skip_[v] = remat_[v] == RematValue ? Fold::Remat : Fold::None;
