@@ -44,6 +44,7 @@ enum WarnGroups : u16 {
     X(Deprecated, "deprecated-declarations", WDefault) \
     X(AsmFnPtr, "asm-function-pointer", WDefault) \
     X(Odr, "odr", WDefault) \
+    X(SharedExport, "shared-export", WDefault) \
     X(ReturnLocalAddr, "return-local-addr", WDefault | WAll) \
     X(Dangling, "dangling", WDefault | WAll) \
     X(IteratorInvalidation, "iterator-invalidation", WDefault | WAll) \

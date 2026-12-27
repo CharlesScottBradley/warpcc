@@ -3277,19 +3277,27 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
     if constexpr (Ftl::target_has_host_names) {
-        auto exportable_shared = [](const Func* f) {
-            if (!f->body || f->runtime || f->lazy || f->dispatcher || f->implicit || f->va) return false;
-            if (f->attrs & Ftl::FnAttr::Internal) return false;
+        auto shared_candidate = [](const Func* f) {
+            if (!f->body || f->runtime || f->lazy || f->dispatcher || f->implicit) return false;
+            return !(f->attrs & Ftl::FnAttr::Internal);
+        };
+        // Why a function's signature keeps it out of a shared library, or null if it can be exported.
+        auto shared_obstacle = [](const Func* f) -> const char* {
+            if (f->va) return "it is variadic";
             auto number = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
-            if (!(f->ty->base->kind == TypeKind::Void || number(f->ty->base))) return false;
-            if (!std::ranges::all_of(f->ty->params, number)) return false;
+            if (!(f->ty->base->kind == TypeKind::Void || number(f->ty->base)))
+                return "its result is not a number or pointer of at most 8 bytes";
+            if (!std::ranges::all_of(f->ty->params, number))
+                return "a parameter is not a number or pointer of at most 8 bytes";
             if constexpr (Ftl::target_os_unix) {
                 for (const Type* t : f->ty->params)
-                    if (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func) return false;
+                    if (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func)
+                        return "a parameter is a function pointer";
                 for (int left[2] = {8, 8}; const Type* t : f->ty->params)
-                    if (Ftl::arch_info.arch == Ftl::Arch::A64 && --left[t->is_float()] < 0 && t->size < 8) return false;
+                    if (Ftl::arch_info.arch == Ftl::Arch::A64 && --left[t->is_float()] < 0 && t->size < 8)
+                        return "a parameter passed on the stack has fewer than 8 bytes";
             }
-            return true;
+            return nullptr;
         };
         if (!opt.dyn_libs.empty()) {
             UnorderedMap<String, String> dyn_sym_to_lib;
@@ -3311,11 +3319,15 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (opt.shared) {
             UnorderedSet<String> seen_exp;
             for (Func* f : prog.funcs) {
-                if (!exportable_shared(f)) continue;
+                if (!shared_candidate(f)) continue;
                 StringView n = interner().name(f->name);
                 if (n.empty() || n.starts_with("__") || n == "main") continue;
                 if (f->extern_c || f->c_linkage || !cxx) {
                     if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                    if (const char* why = shared_obstacle(f)) {
+                        warning(Warn::SharedExport, f->loc, "'{}' is not exported from the shared library: {}", n, why);
+                        continue;
+                    }
                     if (seen_exp.insert(String(n)).second) {
                         prog.host_names[f][2] = interner().intern(n) + 1;
                         if (!contains(prog.roots, f)) prog.roots.push_back(f);
