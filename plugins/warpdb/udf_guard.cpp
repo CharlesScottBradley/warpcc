@@ -176,8 +176,25 @@ bool is_allowlisted_external(StringView raw) {
     return false;
 }
 
+bool in_warp_udaf_ns(const Decl* d) {
+    if (!d) return false;
+    if (d->qualified.starts_with("warp_udaf_")) return true;
+    for (const Decl* p = d->parent; p; p = p->parent) {
+        if (p->is(Decl::Kind::Namespace) && (p->name.starts_with("warp_udaf_") || p->qualified.starts_with("warp_udaf_")))
+            return true;
+    }
+    return false;
+}
+
+bool is_safe_builtin_class(StringView q) {
+    StringView s = strip_prefix(q, "::");
+    return s.starts_with("std::") || s.starts_with("re::")
+        || s == "GSView" || s == "DiskGS" || s == "GSArena";
+}
+
 void check_udf_program(const Program& prog, Diags& diags) {
     Vec<const Decl*> roots;
+    Vec<const Decl*> seed_classes;
     UnorderedMap<StringView, Vec<const Decl*>> by_name;
     UnorderedMap<String, Vec<const Decl*>> by_qual;
 
@@ -187,22 +204,107 @@ void check_udf_program(const Program& prog, Diags& diags) {
             if (!d->qualified.empty()) by_qual[d->qualified].push_back(d);
             if (d->attr("warpdb", "udf")) roots.push_back(d);
         } else if (d->is(Decl::Kind::Class) && d->attr("warpdb", "udf")) {
+            seed_classes.push_back(d);
             for (const Decl* m : d->members)
                 if (m->is(Decl::Kind::Function)) roots.push_back(m);
         }
     }
-    if (roots.empty()) return;
+    if (roots.empty() && seed_classes.empty()) return;
 
     UnorderedSet<const Decl*> visited;
+    UnorderedSet<const Decl*> visited_classes;
     Vec<const Decl*> work;
     auto push = [&](const Decl* d) {
         if (d && visited.insert(d).second) work.push_back(d);
     };
+
+    auto audit_class_decl = [&](auto& self_cls, const Decl* cls) -> void {
+        if (!cls || !cls->is(Decl::Kind::Class)) return;
+        if (is_safe_builtin_class(cls->qualified)) return;
+        if (!visited_classes.insert(cls).second) return;
+        for (const Decl* m : cls->members) {
+            if (m->is(Decl::Kind::Function)) {
+                push(m);
+            } else if (m->is(Decl::Kind::Class)) {
+                self_cls(self_cls, m);
+            } else if (m->is(Decl::Kind::Variable) && !m->is_constexpr) {
+                diags.error(m->pos, "non-constexpr static member '" + m->qualified
+                                        + "' is forbidden inside [[warpdb::udf]]");
+            }
+        }
+        for (const Ftl::Plugin::Field& fld : cls->fields) {
+            if (!fld.init.empty() && fld.init.find('(') != String::npos) {
+                diags.error(fld.pos, "call expression in default member initializer '" + String(fld.name)
+                                         + "' is forbidden inside [[warpdb::udf]]");
+            }
+            const Type* ft = fld.type;
+            for (int depth = 0; ft && depth < 8; ++depth) {
+                if (ft->decl && ft->decl->is(Decl::Kind::Class)) self_cls(self_cls, ft->decl);
+                if (ft->kind == Type::Kind::Pointer || ft->kind == Type::Kind::Reference || ft->kind == Type::Kind::Array)
+                    ft = ft->base;
+                else
+                    break;
+            }
+        }
+        for (const Type* base : cls->bases) {
+            if (base && base->decl && base->decl->is(Decl::Kind::Class)) self_cls(self_cls, base->decl);
+        }
+    };
+
+    auto audit_type_classes = [&](auto& self_ty, const Type* t, int depth) -> void {
+        if (!t || depth > 8) return;
+        if (t->decl && t->decl->is(Decl::Kind::Class)) audit_class_decl(audit_class_decl, t->decl);
+        if (t->base) self_ty(self_ty, t->base, depth + 1);
+        for (const Ftl::Plugin::TemplateArg& ta : t->args) {
+            if (ta.type) self_ty(self_ty, ta.type, depth + 1);
+        }
+    };
+
     for (const Decl* r : roots) push(r);
+    for (const Decl* c : seed_classes) audit_class_decl(audit_class_decl, c);
+
+    // Defense-in-depth across TU when [[warpdb::udf]] is active:
+    // 1. Audit all functions, classes, and reject non-constexpr variables inside warp_udaf_* namespaces.
+    // 2. Reject [[gnu::constructor]] / [[gnu::destructor]] init-priority escapes anywhere in the TU.
+    for (const Decl* d : prog.decls) {
+        if (d->is(Decl::Kind::Function)) {
+            bool has_init_attr = d->attr("gnu", "constructor") || d->attr("gnu", "destructor")
+                || d->attr("", "constructor") || d->attr("", "destructor");
+            if (!has_init_attr && d->pos) {
+                String ln = Ftl::Plugin::source_line(d->pos);
+                if (ln.find("gnu::constructor") != String::npos || ln.find("gnu::destructor") != String::npos
+                    || ln.find("constructor)") != String::npos || ln.find("destructor)") != String::npos
+                    || ln.find("__constructor__") != String::npos || ln.find("__destructor__") != String::npos) {
+                    has_init_attr = true;
+                }
+            }
+            if (has_init_attr) {
+                diags.error(d->pos, "constructor/destructor attribute on '" + d->qualified
+                                        + "' is forbidden when [[warpdb::udf]] is active");
+            }
+            if (in_warp_udaf_ns(d)) push(d);
+        } else if (d->is(Decl::Kind::Class)) {
+            if (in_warp_udaf_ns(d)) audit_class_decl(audit_class_decl, d);
+        } else if (d->is(Decl::Kind::Variable)) {
+            if (in_warp_udaf_ns(d)) {
+                if (!d->is_constexpr) {
+                    diags.error(d->pos, "non-constexpr namespace variable '" + d->qualified
+                                            + "' is forbidden inside [[warpdb::udf]]");
+                }
+                audit_type_classes(audit_type_classes, d->type, 0);
+            }
+        }
+    }
 
     while (!work.empty()) {
         const Decl* fn = work.back();
         work.pop_back();
+
+        // Audit user classes referenced in return type and parameter types (catching implicit ctors/dtors).
+        audit_type_classes(audit_type_classes, fn->type, 0);
+        for (const Ftl::Plugin::Param& p : fn->params) {
+            audit_type_classes(audit_type_classes, p.type, 0);
+        }
 
         // Check parameter and return types for function pointers.
         if (fn->type && is_funcptr_type(fn->type->base)) {
@@ -217,6 +319,7 @@ void check_udf_program(const Program& prog, Diags& diags) {
 
         // Audit every resolved and unresolved call site in the AST.
         for (const CallSite& cs : fn->calls) {
+            for (const Type* at : cs.args) audit_type_classes(audit_type_classes, at, 0);
             if (cs.name == "__warpcc_inline_asm") {
                 diags.error(cs.pos, "inline assembly is forbidden inside [[warpdb::udf]]");
                 continue;
