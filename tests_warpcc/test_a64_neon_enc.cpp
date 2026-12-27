@@ -1,0 +1,207 @@
+// MIT License, see LICENSE
+// Copyright (c) 2026 Charles Scott Bradley
+// Bit-exact ARM64 Advanced SIMD (NEON) instruction encoding verification test (166 instructions).
+
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "support/common.h"
+#include "arch/a64/a64_asm.h"
+
+using namespace Ftl::A64;
+
+struct Case {
+    const char* name;
+    uint32_t actual;
+    uint32_t expect;
+};
+
+int main(int argc, char** argv) {
+    std::vector<Case> cases = {
+        {"add",    vadd(0, 1, 2, 3), 0x4e238441u},
+        {"add",    vadd(1, 1, 2, 3), 0x4e638441u},
+        {"add",    vadd(2, 1, 2, 3), 0x4ea38441u},
+        {"add",    vadd(3, 1, 2, 3), 0x4ee38441u},
+        {"sub",    vsub(0, 1, 2, 3), 0x6e238441u},
+        {"sub",    vsub(2, 1, 2, 3), 0x6ea38441u},
+        {"sub",    vsub(3, 1, 2, 3), 0x6ee38441u},
+        {"mul",    vmul(0, 1, 2, 3), 0x4e239c41u},
+        {"mul",    vmul(1, 1, 2, 3), 0x4e639c41u},
+        {"mul",    vmul(2, 1, 2, 3), 0x4ea39c41u},
+        {"mla",    vmla(2, 1, 2, 3), 0x4ea39441u},
+        {"mls",    vmls(2, 1, 2, 3), 0x6ea39441u},
+        {"and",    vand(1, 2, 3), 0x4e231c41u},
+        {"bic",    vbic(1, 2, 3), 0x4e631c41u},
+        {"orr",    vorr(1, 2, 3), 0x4ea31c41u},
+        {"eor",    veor(1, 2, 3), 0x6e231c41u},
+        {"bsl",    vbsl(1, 2, 3), 0x6e631c41u},
+        {"bit",    vbit(1, 2, 3), 0x6ea31c41u},
+        {"bif",    vbif(1, 2, 3), 0x6ee31c41u},
+        {"mvn",    vmvn(1, 2), 0x6e205841u},
+        {"neg",    vneg(2, 1, 2), 0x6ea0b841u},
+        {"neg",    vneg(3, 1, 2), 0x6ee0b841u},
+        {"abs",    vabs(0, 1, 2), 0x4e20b841u},
+        {"abs",    vabs(1, 1, 2), 0x4e60b841u},
+        {"abs",    vabs(2, 1, 2), 0x4ea0b841u},
+        {"abs",    vabs(3, 1, 2), 0x4ee0b841u},
+        {"cmeq",   vcmeq(0, 1, 2, 3), 0x6e238c41u},
+        {"cmeq",   vcmeq(1, 1, 2, 3), 0x6e638c41u},
+        {"cmeq",   vcmeq(2, 1, 2, 3), 0x6ea38c41u},
+        {"cmeq",   vcmeq(3, 1, 2, 3), 0x6ee38c41u},
+        {"cmgt",   vcmgt(2, 1, 2, 3), 0x4ea33441u},
+        {"cmgt",   vcmgt(3, 1, 2, 3), 0x4ee33441u},
+        {"cmge",   vcmge(2, 1, 2, 3), 0x4ea33c41u},
+        {"cmhi",   vcmhi(2, 1, 2, 3), 0x6ea33441u},
+        {"cmhi",   vcmhi(3, 1, 2, 3), 0x6ee33441u},
+        {"cmhs",   vcmhs(2, 1, 2, 3), 0x6ea33c41u},
+        {"smax",   vsmax(0, 1, 2, 3), 0x4e236441u},
+        {"smax",   vsmax(1, 1, 2, 3), 0x4e636441u},
+        {"smax",   vsmax(2, 1, 2, 3), 0x4ea36441u},
+        {"smin",   vsmin(2, 1, 2, 3), 0x4ea36c41u},
+        {"umax",   vumax(2, 1, 2, 3), 0x6ea36441u},
+        {"umin",   vumin(2, 1, 2, 3), 0x6ea36c41u},
+        {"sqadd",  vsqadd(0, 1, 2, 3), 0x4e230c41u},
+        {"uqadd",  vuqadd(1, 1, 2, 3), 0x6e630c41u},
+        {"sqsub",  vsqsub(0, 1, 2, 3), 0x4e232c41u},
+        {"uqsub",  vuqsub(1, 1, 2, 3), 0x6e632c41u},
+        {"uhadd",  vuhadd(0, 1, 2, 3), 0x6e230441u},
+        {"urhadd", vurhadd(0, 1, 2, 3), 0x6e231441u},
+        {"uabd",   vuabd(0, 1, 2, 3), 0x6e237441u},
+        {"shl",    vshl_imm(0, 1, 2, 3), 0x4f0b5441u},
+        {"shl",    vshl_imm(1, 1, 2, 5), 0x4f155441u},
+        {"shl",    vshl_imm(2, 1, 2, 7), 0x4f275441u},
+        {"shl",    vshl_imm(3, 1, 2, 11), 0x4f4b5441u},
+        {"sshr",   vsshr_imm(0, 1, 2, 3), 0x4f0d0441u},
+        {"sshr",   vsshr_imm(2, 1, 2, 31), 0x4f210441u},
+        {"sshr",   vsshr_imm(3, 1, 2, 63), 0x4f410441u},
+        {"ushr",   vushr_imm(1, 1, 2, 5), 0x6f1b0441u},
+        {"ushr",   vushr_imm(2, 1, 2, 16), 0x6f300441u},
+        {"ushr",   vushr_imm(3, 1, 2, 32), 0x6f600441u},
+        {"shrn",   vshrn(0, false, 1, 2, 4), 0x0f0c8441u},
+        {"shrn2",  vshrn(0, true, 1, 2, 4), 0x4f0c8441u},
+        {"shrn",   vshrn(2, false, 1, 2, 16), 0x0f308441u},
+        {"sshl",   vsshl(2, 1, 2, 3), 0x4ea34441u},
+        {"ushl",   vushl(3, 1, 2, 3), 0x6ee34441u},
+        {"sxtl",   vsxtl(0, false, 1, 2), 0x0f08a441u},
+        {"sxtl2",  vsxtl(0, true, 1, 2), 0x4f08a441u},
+        {"sxtl",   vsxtl(1, false, 1, 2), 0x0f10a441u},
+        {"sxtl2",  vsxtl(2, true, 1, 2), 0x4f20a441u},
+        {"uxtl",   vuxtl(0, false, 1, 2), 0x2f08a441u},
+        {"uxtl2",  vuxtl(1, true, 1, 2), 0x6f10a441u},
+        {"uxtl",   vuxtl(2, false, 1, 2), 0x2f20a441u},
+        {"xtn",    vxtn(0, false, 1, 2), 0x0e212841u},
+        {"xtn2",   vxtn(0, true, 1, 2), 0x4e212841u},
+        {"xtn",    vxtn(1, false, 1, 2), 0x0e612841u},
+        {"xtn",    vxtn(2, false, 1, 2), 0x0ea12841u},
+        {"saddw",  vsaddw(2, false, 1, 2, 3), 0x0ea31041u},
+        {"saddw2", vsaddw(2, true, 1, 2, 3), 0x4ea31041u},
+        {"uaddw",  vuaddw(2, false, 1, 2, 3), 0x2ea31041u},
+        {"uaddw2", vuaddw(2, true, 1, 2, 3), 0x6ea31041u},
+        {"smull",  vsmull(1, false, 1, 2, 3), 0x0e63c041u},
+        {"smull2", vsmull(1, true, 1, 2, 3), 0x4e63c041u},
+        {"umull",  vumull(2, false, 1, 2, 3), 0x2ea3c041u},
+        {"umull2", vumull(2, true, 1, 2, 3), 0x6ea3c041u},
+        {"smlal",  vsmlal(1, false, 1, 2, 3), 0x0e638041u},
+        {"smlal2", vsmlal(1, true, 1, 2, 3), 0x4e638041u},
+        {"smlal",  vsmlal(2, false, 1, 2, 3), 0x0ea38041u},
+        {"umlal2", vumlal(2, true, 1, 2, 3), 0x6ea38041u},
+        {"sdot",   vsdot(1, 2, 3), 0x4e839441u},
+        {"udot",   vudot(1, 2, 3), 0x6e839441u},
+        {"uaddlp", vuaddlp(0, 1, 2), 0x6e202841u},
+        {"uaddlp", vuaddlp(1, 1, 2), 0x6e602841u},
+        {"uaddlp", vuaddlp(2, 1, 2), 0x6ea02841u},
+        {"saddlp", vsaddlp(1, 1, 2), 0x4e602841u},
+        {"uadalp", vuadalp(1, 1, 2), 0x6e606841u},
+        {"addv",   vaddv(0, 1, 2), 0x4e31b841u},
+        {"addv",   vaddv(1, 1, 2), 0x4e71b841u},
+        {"addv",   vaddv(2, 1, 2), 0x4eb1b841u},
+        {"saddlv", vsaddlv(2, 1, 2), 0x4eb03841u},
+        {"uaddlv", vuaddlv(2, 1, 2), 0x6eb03841u},
+        {"smaxv",  vsmaxv(2, 1, 2), 0x4eb0a841u},
+        {"sminv",  vsminv(2, 1, 2), 0x4eb1a841u},
+        {"umaxv",  vumaxv(2, 1, 2), 0x6eb0a841u},
+        {"uminv",  vuminv(2, 1, 2), 0x6eb1a841u},
+        {"addp",   vaddp(0, 1, 2, 3), 0x4e23bc41u},
+        {"addp",   vaddp(3, 1, 2, 3), 0x4ee3bc41u},
+        {"addp",   vaddp_d(1, 2), 0x5ef1b841u},
+        {"faddp",  vfaddp_d(1, 2), 0x7e70d841u},
+        {"faddp",  vfaddp_s(1, 2), 0x7e30d841u},
+        {"faddp",  vfaddp(0, 1, 2, 3), 0x6e23d441u},
+        {"faddp",  vfaddp(1, 1, 2, 3), 0x6e63d441u},
+        {"fmla",   vfmla(0, 1, 2, 3), 0x4e23cc41u},
+        {"fmla",   vfmla(1, 1, 2, 3), 0x4e63cc41u},
+        {"fmls",   vfmls(0, 1, 2, 3), 0x4ea3cc41u},
+        {"fmls",   vfmls(1, 1, 2, 3), 0x4ee3cc41u},
+        {"fabs",   vfabs(0, 1, 2), 0x4ea0f841u},
+        {"fabs",   vfabs(1, 1, 2), 0x4ee0f841u},
+        {"fneg",   vfneg(0, 1, 2), 0x6ea0f841u},
+        {"fneg",   vfneg(1, 1, 2), 0x6ee0f841u},
+        {"fcmeq",  vfcmeq(0, 1, 2, 3), 0x4e23e441u},
+        {"fcmeq",  vfcmeq(1, 1, 2, 3), 0x4e63e441u},
+        {"fcmge",  vfcmge(0, 1, 2, 3), 0x6e23e441u},
+        {"fcmge",  vfcmge(1, 1, 2, 3), 0x6e63e441u},
+        {"fcmgt",  vfcmgt(0, 1, 2, 3), 0x6ea3e441u},
+        {"fcmgt",  vfcmgt(1, 1, 2, 3), 0x6ee3e441u},
+        {"fcvtzs", vfcvtzs(0, 1, 2), 0x4ea1b841u},
+        {"fcvtzs", vfcvtzs(1, 1, 2), 0x4ee1b841u},
+        {"scvtf",  vscvtf(0, 1, 2), 0x4e21d841u},
+        {"scvtf",  vscvtf(1, 1, 2), 0x4e61d841u},
+        {"fcvtl",  vfcvtl(false, 1, 2), 0x0e617841u},
+        {"fcvtl2", vfcvtl(true, 1, 2), 0x4e617841u},
+        {"fcvtn",  vfcvtn(false, 1, 2), 0x0e616841u},
+        {"fcvtn2", vfcvtn(true, 1, 2), 0x4e616841u},
+        {"dup",    vdup_gpr(0, 1, 2), 0x4e010c41u},
+        {"dup",    vdup_gpr(1, 1, 2), 0x4e020c41u},
+        {"dup",    vdup_gpr(2, 1, 2), 0x4e040c41u},
+        {"dup",    vdup_gpr(3, 1, 2), 0x4e080c41u},
+        {"dup",    vdup_lane(2, 1, 2, 3), 0x4e1c0441u},
+        {"dup",    vdup_lane(3, 1, 2, 1), 0x4e180441u},
+        {"ins",    vins_gpr(2, 1, 3, 4), 0x4e1c1c81u},
+        {"ins",    vins_gpr(3, 1, 1, 4), 0x4e181c81u},
+        {"ins",    vins_lane(2, 1, 3, 2, 1), 0x6e1c2441u},
+        {"ins",    vins_lane(3, 1, 1, 2, 0), 0x6e180441u},
+        {"umov",   vumov(0, 4, 2, 7), 0x0e0f3c44u},
+        {"umov",   vumov(1, 4, 2, 5), 0x0e163c44u},
+        {"umov",   vumov(2, 4, 2, 3), 0x0e1c3c44u},
+        {"mov",    vumov(3, 4, 2, 1), 0x4e183c44u},
+        {"smov",   vsmov(0, 0, 4, 2, 3), 0x0e072c44u},
+        {"smov",   vsmov(1, 1, 4, 2, 3), 0x4e0e2c44u},
+        {"ext",    vext(1, 2, 3, 8), 0x6e034041u},
+        {"rev64",  vrev64(0, 1, 2), 0x4e200841u},
+        {"rev64",  vrev64(1, 1, 2), 0x4e600841u},
+        {"rev64",  vrev64(2, 1, 2), 0x4ea00841u},
+        {"rev32",  vrev32(0, 1, 2), 0x6e200841u},
+        {"rev32",  vrev32(1, 1, 2), 0x6e600841u},
+        {"rev16",  vrev16(1, 2), 0x4e201841u},
+        {"uzp1",   vuzp1(2, 1, 2, 3), 0x4e831841u},
+        {"trn1",   vtrn1(2, 1, 2, 3), 0x4e832841u},
+        {"zip1",   vzip1(2, 1, 2, 3), 0x4e833841u},
+        {"zip1",   vzip1(3, 1, 2, 3), 0x4ec33841u},
+        {"uzp2",   vuzp2(2, 1, 2, 3), 0x4e835841u},
+        {"trn2",   vtrn2(2, 1, 2, 3), 0x4e836841u},
+        {"zip2",   vzip2(2, 1, 2, 3), 0x4e837841u},
+        {"tbl",    vtbl1(1, 2, 3), 0x4e030041u},
+        {"movi",   vmovi_16b(1, 0xFF), 0x4f07e7e1u},
+        {"ld1",    vld1(2, 1, 2), 0x4c407841u},
+        {"st1",    vst1(2, 1, 2), 0x4c007841u},
+    };
+    if (argc > 2 && std::strcmp(argv[1], "--dump") == 0) {
+        FILE* f = std::fopen(argv[2], "wb");
+        if (!f) return 1;
+        for (const auto& c : cases) std::fwrite(&c.actual, 4, 1, f);
+        std::fclose(f);
+    }
+    int bad = 0;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        if (cases[i].actual != cases[i].expect) {
+            std::printf("ENC FAIL #%zu (%s): got=0x%08x expect=0x%08x\n",
+                        i, cases[i].name, cases[i].actual, cases[i].expect);
+            ++bad;
+        }
+    }
+    if (bad != 0) return 1;
+    std::printf("A64_NEON_ENC PASS (%zu/%zu encodings bit-exact)\n", cases.size(), cases.size());
+    return 0;
+}

@@ -5,6 +5,7 @@
 #include "ir/facts.h"
 #include "ir/passes.h"
 #include "ir/util.h"
+#include "ir/a64_vops.h"
 #include "ir/x86_vops.h"
 
 namespace Ftl::IR {
@@ -101,6 +102,13 @@ static Inst* lane_slot(Function& f, i64 bytes) {
 
 static Inst* sum_i64_lanes(Function& f, Block* m, Inst* x) {
     auto mb = IRBuilder(f).before_terminator(m);
+    if constexpr (target_is_a64) {
+        Inst* h = mb.make(Op::VOp, Ty::V128, {x});
+        h->imm = a64_vop_enc(A64VOp::AddP, Ty::I64);
+        Inst* e = mb.make(Op::VToInt, Ty::I64, {h});
+        e->imm = i64(VToIntKind::Low64);
+        return e;
+    }
     auto vop = [&](Ty t, InitList<Inst*> ops, i64 enc) {
         Inst* h = mb.make(Op::VOp, t, ops);
         h->imm = enc;
@@ -547,7 +555,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         sums_.clear();
         for (Inst* i : b->insts) {
             if (i->op != Op::Phi || i == c.iv || match_sum(i, b, c)) continue;
-            if (arms_.arm || f32_ || !wide_ || zmm_ || i->ty != Ty::I64) return false;
+            if (arms_.arm || f32_ || !(wide_ || target_is_a64) || zmm_ || i->ty != Ty::I64) return false;
             Inst* u = i->ops[c.back_idx];
             Inst *z, *cm;
             if (u->block == b && u->op == Op::Select && u->ops[2] == i) {
@@ -688,7 +696,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             for (Inst* i : b->insts)
                 if (abs_piece[i] && uses[i] != 1) return false;
         }
-        if constexpr (!target_has_x86_vector_ops)
+        if constexpr (!target_has_x86_vector_ops && !target_is_a64)
             if (rev_ || any_abs || arms_.arm || !counts_.empty() || !sums_.empty()) return false;
         auto vec_or_invariant = [&](Inst* v) {
             return vec[v] || ((!local[v] || is_uni(v)) && v->ty == Ty::F64 && (!f32 || is_float_exact(v)));
@@ -696,12 +704,14 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         for (Inst* i : b->insts) {
             if (i == c.iv || i == c.next || i == cmp || i == t || arm_of(i) == 4) continue;
             refused_at_ = i;
-            if constexpr (!target_has_x86_vector_ops)
+            if constexpr (!target_has_x86_vector_ops && !target_is_a64)
                 if ((i->op != Op::Shl && i->op != Op::Add && i->op != Op::Sub && !(f32 && i->op == Op::FRound32)
                      && !target_vector_op(i->op, f32 ? Ty::V128 : Ty::V2F64, mem))
                     || (i->op == Op::Load && (i->ty != Ty::F64 || i->mem != mem))
                     || (i->op == Op::Store && i->mem != mem))
                     return false;
+            if constexpr (target_is_a64)
+                if ((i->op == Op::Load || i->op == Op::Store) && arm_of(i)) return false;
             if (count_part(i)) {
                 if (i->op >= Op::FEq && i->op <= Op::FGe
                     && (!vec_or_invariant(i->ops[0]) || !vec_or_invariant(i->ops[1])
@@ -715,7 +725,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 if (abs_piece[i]) continue;
                 Inst* ps[5];
                 if (Inst* x = abs_source(i, f32, ps)) {
-                    if (!vec[x] || !(wide_ || zmm_)) return false;
+                    if (!vec[x] || !(wide_ || zmm_ || target_is_a64)) return false;
                     vec[i] = 1;
                     continue;
                 }
@@ -771,7 +781,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 case Op::FFma:
-                    if (i->ty != (f32 ? Ty::F32 : Ty::F64) || !(vt_ == Ty::V512 || (vt_ == Ty::V256 && fma_)))
+                    if (i->ty != (f32 ? Ty::F32 : Ty::F64)
+                        || !(vt_ == Ty::V512 || ((vt_ == Ty::V256 || target_is_a64) && fma_)))
                         return false;
                     for (Inst* o : i->ops)
                         if (!vec[o] && (local[o] || o->ty != i->ty)) return false;
@@ -822,7 +833,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 case Op::FNeg:
-                    if (!(wide_ || zmm_) || i->ty != Ty::F64 || !vec[i->ops[0]]) return false;
+                    if (!(wide_ || zmm_ || target_is_a64) || i->ty != Ty::F64 || !vec[i->ops[0]]) return false;
                     vec[i] = 1;
                     continue;
                 case Op::FAdd:
@@ -977,11 +988,12 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         Inst* jv = ib_.at_end(v).make(Op::Phi, Ty::I64);
         v->preds = {g, v};
         Vec<Vec<Inst*>> cacc(counts_.size());
-        Inst* zero = counts_.empty() ? nullptr : gb.make(Op::Splat, Ty::V256, {ib_.entry_const(Ty::I64, 0)});
+        Ty cvt = target_is_a64 ? Ty::V128 : Ty::V256;
+        Inst* zero = counts_.empty() ? nullptr : gb.make(Op::Splat, cvt, {ib_.entry_const(Ty::I64, 0)});
         if (zero) zero->mem = Ty::I64;
         for (usize k = 0; k < counts_.size(); ++k)
             for (int u = 0; u < unroll_; ++u) {
-                Inst* p = ib_.at_end(v).make(Op::Phi, Ty::V256, {zero});
+                Inst* p = ib_.at_end(v).make(Op::Phi, cvt, {zero});
                 p->mem = Ty::I64;
                 cacc[k].push_back(p);
             }
@@ -1031,7 +1043,36 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             auto get = [&](Inst* x) -> Inst* { Inst* l = copy.find(x); return l ? l : vec_of(x); };
             auto put = [&](Inst* x, Inst* n) { copy.set(x, n); };
             constexpr i64 ymm3 = vop_l256 | vop_d256 | vop_x256 | vop_y256;
+            Inst* ones_mask = nullptr;
+            auto get_ones = [&]() -> Inst* {
+                if (!ones_mask) {
+                    ones_mask = gb.make(Op::Splat, Ty::V128, {ib_.entry_const(Ty::I64, -1)});
+                    ones_mask->mem = Ty::I64;
+                }
+                return ones_mask;
+            };
             auto cmp_mask = [&](Inst* cd, bool negated) {
+                if constexpr (target_is_a64) {
+                    Inst *l = get(cd->ops[0]), *r = get(cd->ops[1]);
+                    A64VOp vk = A64VOp::FCmEq;
+                    bool inv = negated;
+                    switch (cd->op) {
+                        case Op::FEq: vk = A64VOp::FCmEq; break;
+                        case Op::FNe: vk = A64VOp::FCmEq; inv = !inv; break;
+                        case Op::FGt: vk = A64VOp::FCmGt; break;
+                        case Op::FGe: vk = A64VOp::FCmGe; break;
+                        case Op::FLt: vk = A64VOp::FCmGt; std::swap(l, r); break;
+                        case Op::FLe: vk = A64VOp::FCmGe; std::swap(l, r); break;
+                        default: break;
+                    }
+                    Inst* mk = vb.make(Op::VOp, Ty::V128, {l, r});
+                    mk->imm = a64_vop_enc(vk, f32_ ? Ty::F32 : Ty::F64);
+                    if (inv) {
+                        mk = vb.make(Op::Xor, Ty::V128, {mk, get_ones()});
+                        mk->mem = Ty::I64;
+                    }
+                    return mk;
+                }
                 Inst* mk = vec(v, Op::VOp, {get(cd->ops[0]), get(cd->ops[1])});
                 mk->imm = 0xC2 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_has_imm
                     | cmppd_pred(cd->op, negated) << vop_imm_shift | ymm3;
@@ -1041,9 +1082,15 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             auto arm_mask = [&](int side) {
                 Inst*& mk = arm_masks[side - 1];
                 if (!mk && arms_.both) {
-                    mk = vec(v, Op::VOp, {cmp_mask(arms_.cond, side == 2), cmp_mask(arms_.cond2, side == 2)});
                     bool all = (arms_.both->op == Op::And) != (side == 2);
-                    mk->imm = (all ? 0x54 : 0x56) | (f32_ ? 3 << vop_prefix_shift : 0) | ymm3;
+                    if constexpr (target_is_a64) {
+                        mk = vb.make(all ? Op::And : Op::Or, Ty::V128,
+                                     {cmp_mask(arms_.cond, side == 2), cmp_mask(arms_.cond2, side == 2)});
+                        mk->mem = Ty::I64;
+                    } else {
+                        mk = vec(v, Op::VOp, {cmp_mask(arms_.cond, side == 2), cmp_mask(arms_.cond2, side == 2)});
+                        mk->imm = (all ? 0x54 : 0x56) | (f32_ ? 3 << vop_prefix_shift : 0) | ymm3;
+                    }
                 }
                 if (!mk) mk = cmp_mask(arms_.cond, side == 2);
                 return mk;
@@ -1056,9 +1103,13 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     if (i->op == Op::Select) {
                         Inst* x = get(i->ops[2]);
                         Inst* y = get(i->ops[1]);
-                        Inst* bl = vec(v, Op::VOp, {x, y, arm_mask(1)});
-                        bl->imm = (f32_ ? 0x4A : 0x4B) | 2 << vop_map_shift | vop_is4 | ymm3;
-                        put(i, bl);
+                        if constexpr (target_is_a64) {
+                            put(i, vec(v, Op::Select, {arm_mask(1), y, x}));
+                        } else {
+                            Inst* bl = vec(v, Op::VOp, {x, y, arm_mask(1)});
+                            bl->imm = (f32_ ? 0x4A : 0x4B) | 2 << vop_map_shift | vop_is4 | ymm3;
+                            put(i, bl);
+                        }
                     } else if (i->op == Op::Load) {
                         Inst* l = vb.make(Op::VMem, vt_, {a, arm_mask(arm_of(i))});
                         l->imm = x86_vop_maskmov(true, !f32_);
@@ -1084,23 +1135,27 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     put(i, src);
                 } else if (i->op == Op::SIToF) {
                     Inst* cv = vec(v, Op::VOp, {get(i->ops[0])});
-                    cv->imm = 0xE6 | 2 << vop_prefix_shift | vop_unary | vop_l256 | vop_d256;
+                    cv->imm = target_is_a64 ? a64_vop_enc(A64VOp::ScvtF, Ty::F64)
+                                            : 0xE6 | 2 << vop_prefix_shift | vop_unary | vop_l256 | vop_d256;
                     put(i, cv);
                 } else if (i->op == Op::Load && !is_uni(i) && (i->ty == Ty::F64 || i->ty == Ty::I32)) {
                     Inst* l = vb.load(vt_, vt_, addr_of(i->ops[0]));
                     put(i, l);
                 } else if ((i->op == Op::FRound32 || i->op == Op::FExt) && i->ops[0]->op == Op::SIToF) {
                     Inst* cv = vec(v, Op::VOp, {get(i->ops[0]->ops[0])});
-                    cv->imm = 0x5B | 3 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
+                    cv->imm = target_is_a64 ? a64_vop_enc(A64VOp::ScvtF, Ty::F32)
+                                            : 0x5B | 3 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
                     put(i, cv);
                 } else if (i->op == Op::FToSI && !f32_) {
                     Inst* cv = vb.make(Op::VOp, Ty::V128, {get(i->ops[0])});
                     cv->mem = Ty::I32;
-                    cv->imm = 0xE6 | vop_unary | vop_l256 | vop_x256;
+                    cv->imm = target_is_a64 ? a64_vop_enc(A64VOp::FcvtZS, Ty::F64)
+                                            : 0xE6 | vop_unary | vop_l256 | vop_x256;
                     put(i, cv);
                 } else if (i->op == Op::FToSI) {
                     Inst* cv = vec(v, Op::VOp, {get(i->ops[0])});
-                    cv->imm = 0x5B | 2 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
+                    cv->imm = target_is_a64 ? a64_vop_enc(A64VOp::FcvtZS, Ty::F32)
+                                            : 0x5B | 2 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
                     put(i, cv);
                 } else if (i->op == Op::FRound32) {
                     Inst* x = i->ops[0];
@@ -1116,6 +1171,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     Inst* a = get(i->ops[0]);
                     Inst* bb = get(i->ops[1]);
                     put(i, vec(v, i->op, {a, bb}));
+                } else if (i->op == Op::FFma && target_is_a64) {
+                    put(i, vec(v, Op::FFma, {get(i->ops[0]), get(i->ops[1]), get(i->ops[2])}));
                 } else if (i->op == Op::FFma && vt_ == Ty::V512) {
                     Inst* x = vec(v, Op::VOp, {get(i->ops[2]), get(i->ops[0]), get(i->ops[1])});
                     x->imm = 0xB8 | 1 << vop_map_shift | vop_dst_src | vop_w | vop_evex | vop_l512 | vop_d512
@@ -1130,18 +1187,26 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 } else if (i->op == Op::FSqrt && !f32_) {
                     put(i, vec(v, Op::FSqrt, {get(i->ops[0])}));
                 } else if (Inst* ps[5]; (i->op == Op::Bitcast || i->op == Op::FExt) && abs_source(i, f32_, ps)) {
-                    Inst* x = vec(v, Op::VOp, {vec_of(negative_zero()), get(abs_source(i, f32_, ps))});
-                    x->imm = vt_ == Ty::V512
-                        ? 0xDF | vop_w | vop_evex | vop_l512 | vop_d512 | vop_x512 | vop_y512
-                        : 0x55 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
-                    put(i, x);
+                    if constexpr (target_is_a64) {
+                        put(i, vec(v, Op::FAbs, {get(abs_source(i, f32_, ps))}));
+                    } else {
+                        Inst* x = vec(v, Op::VOp, {vec_of(negative_zero()), get(abs_source(i, f32_, ps))});
+                        x->imm = vt_ == Ty::V512
+                            ? 0xDF | vop_w | vop_evex | vop_l512 | vop_d512 | vop_x512 | vop_y512
+                            : 0x55 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
+                        put(i, x);
+                    }
                 } else if (i->op == Op::FNeg) {
-                    Inst* nz = negative_zero();
-                    Inst* x = vec(v, Op::VOp, {get(i->ops[0]), vec_of(nz)});
-                    x->imm = vt_ == Ty::V512
-                        ? 0xEF | vop_w | vop_evex | vop_l512 | vop_d512 | vop_x512 | vop_y512
-                        : 0x57 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
-                    put(i, x);
+                    if constexpr (target_is_a64) {
+                        put(i, vec(v, Op::FNeg, {get(i->ops[0])}));
+                    } else {
+                        Inst* nz = negative_zero();
+                        Inst* x = vec(v, Op::VOp, {get(i->ops[0]), vec_of(nz)});
+                        x->imm = vt_ == Ty::V512
+                            ? 0xEF | vop_w | vop_evex | vop_l512 | vop_d512 | vop_x512 | vop_y512
+                            : 0x57 | (f32_ ? 3 << vop_prefix_shift : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
+                        put(i, x);
+                    }
                 } else if (i->op == Op::Store) {
                     Inst* val = get(i->ops[1]);
                     vb.store(vt_, addr_of(i->ops[0]), val);
@@ -1149,12 +1214,28 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             }
             for (usize k = 0; k < counts_.size(); ++k) {
                 Inst* acc = cacc[k][u];
-                Inst* sub = vb.make(Op::VOp, Ty::V256, {acc, cmp_mask(counts_[k].cmp, false)});
-                sub->imm = 0xFB | ymm3;
-                add_operand(acc, sub);
+                if constexpr (target_is_a64) {
+                    Inst* sub = vb.make(Op::Sub, Ty::V128, {acc, cmp_mask(counts_[k].cmp, false)});
+                    sub->mem = Ty::I64;
+                    add_operand(acc, sub);
+                } else {
+                    Inst* sub = vb.make(Op::VOp, Ty::V256, {acc, cmp_mask(counts_[k].cmp, false)});
+                    sub->imm = 0xFB | ymm3;
+                    add_operand(acc, sub);
+                }
             }
             for (usize k = 0; k < sums_.size(); ++k) {
                 Inst* x = get(sums_[k].x);
+                if constexpr (target_is_a64) {
+                    int n = f32_ ? 4 : 2;
+                    for (int j = 0; j < n; ++j) {
+                        Inst* l = vb.make(Op::VLane, f32_ ? Ty::F32 : Ty::F64, {x});
+                        l->imm = j;
+                        scur[k] = vb.make(Op::FAdd, Ty::F64, {scur[k], f32_ ? vb.make(Op::FExt, Ty::F64, {l}) : l});
+                        if (f32_) scur[k] = vb.make(Op::FRound32, Ty::F64, {scur[k]});
+                    }
+                    continue;
+                }
                 Inst* halves[2] = {x, nullptr};
                 if (vt_ == Ty::V256) {
                     halves[1] = vb.make(Op::VOp, Ty::V128, {x});
@@ -1187,8 +1268,13 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             for (usize k = 0; k < counts_.size(); ++k) {
                 Inst* sum = cacc[k][0]->ops[1];
                 for (int u = 1; u < unroll_; ++u) {
-                    sum = mb.make(Op::VOp, Ty::V256, {sum, cacc[k][u]->ops[1]});
-                    sum->imm = 0xD4 | vop_l256 | vop_d256 | vop_x256 | vop_y256;
+                    if constexpr (target_is_a64) {
+                        sum = mb.make(Op::Add, Ty::V128, {sum, cacc[k][u]->ops[1]});
+                        sum->mem = Ty::I64;
+                    } else {
+                        sum = mb.make(Op::VOp, Ty::V256, {sum, cacc[k][u]->ops[1]});
+                        sum->imm = 0xD4 | vop_l256 | vop_d256 | vop_x256 | vop_y256;
+                    }
                 }
                 Inst* r = mb.make(Op::Add, Ty::I64, {counts_[k].phi->ops[c.pre_idx], sum_i64_lanes(f_, m, sum)});
                 upd.push_back(counts_[k].upd);
@@ -1454,8 +1540,9 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         return d.take(d.fwd(shift) || (mix_ && d.key && d.shift == shift && shift == shift_ && shift >= 2), base);
     }
 
+    bool rich() const { return vector_bytes_ == 32 || target_is_a64; }
     bool narrowing_store(const Inst* i) const {
-        return i->op == Op::Store && (i->mem == Ty::I8 || i->mem == Ty::I16) && lane_ == Ty::I32 && vector_bytes_ == 32
+        return i->op == Op::Store && (i->mem == Ty::I8 || i->mem == Ty::I16) && lane_ == Ty::I32 && rich()
             && !narrow_ && !word_ && !walk_ && !rev_ && !arms_.arm;
     }
     Vec<u8> sat_;
@@ -1494,7 +1581,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
             *x = d->ops[0], *y = d->ops[1];
             if (lane_unsigned(*x) && lane_unsigned(*y)) return 3;
             i64 h = lane_max() / 2;
-            return (sg || sl) && in_range(*x, -h - 1, h) && in_range(*y, -h - 1, h) && (lane_ == Ty::I16 || vector_bytes_ == 32)
+            return (sg || sl) && in_range(*x, -h - 1, h) && in_range(*y, -h - 1, h) && (lane_ == Ty::I16 || rich())
                 ? 4 : 0;
         }
         bool flip = d->is_const(0);
@@ -1524,6 +1611,23 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         return mix_ && rev_index_address(a, iv, body, &base, nullptr, shift_);
     }
     Inst* lane_reverse(Block* g, Block* v, Inst* x) {
+        if constexpr (target_is_a64) {
+            if (lane_ == Ty::I64) {
+                Inst* r = vmake(v, Op::VOp, {x, x});
+                r->imm = a64_vop_enc(A64VOp::Ext, Ty::I8, 8);
+                return r;
+            }
+            if (lane_ == Ty::I32) {
+                Inst* r = vmake(v, Op::VOp, {x});
+                r->imm = a64_vop_enc(A64VOp::Perm32, Ty::I32, 0x1B);
+                return r;
+            }
+            Inst* r1 = vmake(v, Op::VOp, {x});
+            r1->imm = a64_vop_enc(A64VOp::Rev64, lane_);
+            Inst* r2 = vmake(v, Op::VOp, {r1, r1});
+            r2->imm = a64_vop_enc(A64VOp::Ext, Ty::I8, 8);
+            return r2;
+        }
         bool y = vt_ == Ty::V256, q = lane_ == Ty::I64;
         if (y && q) {
             Inst* r = vmake(v, Op::VOp, {x});
@@ -1754,7 +1858,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         word_ = false;
         if (!counted_loop(b, c)) return false;
         if (match_lanes(b, c)) return true;
-        if (vector_bytes_ != 32 || arms_.arm) return false;
+        if (!rich() || arms_.arm) return false;
         bool bytes = false;
         for (Inst* i : b->insts)
             if (i->op == Op::Load || i->op == Op::Store) {
@@ -1834,7 +1938,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                 || (i->op == Op::Store && i->mem != Ty::None)) {
                 lane_ = i->mem;
                 bool ext = i->op == Op::Load && ext_user(i, b);
-                if (i->op == Op::Load && vector_bytes_ == 32 && (ty_size(i->mem) < ty_size(i->ty) || ext)) {
+                if (i->op == Op::Load && rich() && (ty_size(i->mem) < ty_size(i->ty) || ext)) {
                     lane_ = ext ? Ty::I64 : i->ty;
                     for (Inst* st : b->insts)
                         if (st->op == Op::Store) {
@@ -1906,7 +2010,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
             }
             Reduction r{i, u, nullptr, u->op, false};
             if (u->op == Op::Select) {
-                if (i->ty != lane_ || (lane_ != Ty::I32 && (lane_ != Ty::I64 || vector_bytes_ != 32))) return false;
+                if (i->ty != lane_ || (lane_ != Ty::I32 && (lane_ != Ty::I64 || !rich()))) return false;
                 Inst* cm = u->ops[0];
                 Inst* A = u->ops[1];
                 Inst* B = u->ops[2];
@@ -1927,7 +2031,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     continue;
                 }
                 r.minmax = select_minmax(u);
-                if (!r.minmax || ((r.minmax == 2 || r.minmax == -2) && vector_bytes_ != 32)) return false;
+                if (!r.minmax || ((r.minmax == 2 || r.minmax == -2) && !rich())) return false;
                 r.cmp = cm;
                 r.val = v;
                 reds_.push_back(r);
@@ -1957,7 +2061,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
             else if (u->ops[1] == i && u->op != Op::Sub) r.val = u->ops[0];
             else return false;
             if (r.val == i) return false;
-            if (i->ty == Ty::I64 && (lane_ == Ty::I32 || (lane_ == Ty::I64 && vector_bytes_ == 32)) && u->op == Op::Add
+            if (i->ty == Ty::I64 && (lane_ == Ty::I32 || (lane_ == Ty::I64 && rich())) && u->op == Op::Add
                 && r.val->op == Op::ZExt && r.val->block == b && count_tree(r.val->ops[0], b, 6)) {
                 r.zext = r.val;
                 r.val = r.val->ops[0];
@@ -2016,7 +2120,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     continue;
                 }
                 if (!counted) {
-                    bool q = lane_ == Ty::I64 && vector_bytes_ == 32 && i->ops[0]->ty == Ty::I64;
+                    bool q = lane_ == Ty::I64 && rich() && i->ops[0]->ty == Ty::I64;
                     if (narrow_ || (lane_ != Ty::I32 && !q) || (i->ops[0]->ty != Ty::I32 && !q) || !vec_or_invariant(i->ops[0])
                         || !vec_or_invariant(i->ops[1]) || (!vec[i->ops[0]->id] && !vec[i->ops[1]->id]))
                         return false;
@@ -2071,7 +2175,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                         continue;
                     }
                     if (narrow_ && (i->op != Op::Shl || lane_ != Ty::I16 || !i->ops[1]->is_const())) return false;
-                    if (i->ty != vty_ || !vec[i->ops[0]->id] || (i->op == Op::Sar && lane_ == Ty::I64)) return false;
+                    if (i->ty != vty_ || !vec[i->ops[0]->id] || (i->op == Op::Sar && lane_ == Ty::I64 && !target_is_a64)) return false;
                     if (i->ops[1]->is_const()
                             ? (i->ops[1]->imm < 0 || i->ops[1]->imm >= i64(ty_size(lane_)) * 8)
                             : local[i->ops[1]->id] != 0 && !lane_count(i, vec))
@@ -2109,11 +2213,11 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     if (!tri_.empty() && i->ty == Ty::I64 && i->ops[0] == c.iv && i->ops[1]->is_const()
                         && i->ops[1]->imm == 3)
                         continue;
-                    if (lane_ == Ty::I64 && vector_bytes_ == 32 && i->ty == Ty::I64 && wide_mul(i, b)) {
+                    if (lane_ == Ty::I64 && rich() && i->ty == Ty::I64 && wide_mul(i, b)) {
                         vec[i->id] = 1;
                         continue;
                     }
-                    if (lane_ != Ty::I16 && (lane_ != Ty::I32 || vector_bytes_ != 32) && (lane_ != Ty::I64 || vector_bytes_ != 32)
+                    if (lane_ != Ty::I16 && (lane_ != Ty::I32 || !rich()) && (lane_ != Ty::I64 || !rich())
                         && !two_bit_mul(i))
                         return false;
                     [[fallthrough]];
@@ -2145,7 +2249,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                             && (vec[x->id] || x->is_const()) && (vec[y->id] || y->is_const());
                         bool ok = lanes || k > 1 ? lanes
                             : lane_ == Ty::I16 ? vec[x->id] && !local[y->id] && y->ty == Ty::I32 && clean_u16(x)
-                            : lane_ == Ty::I32 && vector_bytes_ == 32 && vec[x->id] && vec_or_invariant(y);
+                            : lane_ == Ty::I32 && rich() && vec[x->id] && vec_or_invariant(y);
                         if (!ok || i->ty != vty_) return false;
                         vec[i->id] = 1;
                         continue;
@@ -2174,8 +2278,9 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                         return false;
                     if (i->mem != lane_) {
                         int by = shift_ - shift_of(i->mem);
-                        if ((narrow_ && !word_) || (walk_ && shift_of(i->mem) != walk_load_shift_) || rev_ || vector_bytes_ != 32 || (i->mem != Ty::I8 && i->mem != Ty::I16 && i->mem != Ty::I32)
-                            || (by != 1 && by != 2 && (by != 3 || i->mem != Ty::I8)))
+                        if ((narrow_ && !word_) || (walk_ && shift_of(i->mem) != walk_load_shift_) || rev_ || !rich()
+                            || (i->mem != Ty::I8 && i->mem != Ty::I16 && i->mem != Ty::I32)
+                            || (by != 1 && by != 2 && (target_is_a64 || by != 3 || i->mem != Ty::I8)))
                             return false;
                     }
                     if ((i->ty != vty_ && !(lane_ == Ty::I64 && ext_user(i, b)))
@@ -2288,7 +2393,8 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
     bool lane_count(const Inst* i, const Vec<u8>& vec) const {
         const Inst* n = i->ops[1];
         i64 bits = i64(ty_size(lane_)) * 8;
-        return vector_bytes_ == 32 && !narrow_ && !word_ && (lane_ == Ty::I32 || (lane_ == Ty::I64 && i->op != Op::Sar))
+        return rich() && !narrow_ && !word_
+            && (lane_ == Ty::I32 || (lane_ == Ty::I64 && (target_is_a64 || i->op != Op::Sar)))
             && n->ty == vty_ && vec[n->id] && n->op == Op::And && n->ops[1]->is_const() && n->ops[1]->imm >= 0
             && n->ops[1]->imm < bits;
     }
@@ -2321,6 +2427,18 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
     }
     Inst* sign64_ = nullptr;
     Inst* minmax(Block* at, int dir, Inst* a, Inst* x, Ty t = Ty::None) {
+        if constexpr (target_is_a64) {
+            bool uns = dir == 2 || dir == -2;
+            if (lane_ == Ty::I64) {
+                Op cmp = uns ? Op::Ugt : Op::Sgt;
+                Inst* mask = dir > 0 ? vmake(at, cmp, {x, a}, Ty::V128) : vmake(at, cmp, {a, x}, Ty::V128);
+                return vmake(at, Op::Select, {mask, x, a}, Ty::V128);
+            }
+            A64VOp vk = uns ? (dir > 0 ? A64VOp::UMax : A64VOp::UMin) : (dir > 0 ? A64VOp::SMax : A64VOp::SMin);
+            Inst* r = ib_.before_terminator(at).make(Op::VOp, Ty::V128, {a, x});
+            r->imm = a64_vop_enc(vk, lane_);
+            return r;
+        }
         bool l = (t == Ty::None ? vt_ : t) == Ty::V256;
         if (lane_ == Ty::I64) {
             auto ab = ib_.before_terminator(at);
@@ -2358,10 +2476,10 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         const i64 lanes = vector_bytes_ / i64(ty_size(lane_));
         bool unsigned_i64_minmax = false;
         for (const Reduction& r : reds_) unsigned_i64_minmax |= lane_ == Ty::I64 && (r.minmax == 2 || r.minmax == -2);
-        sign64_ = unsigned_i64_minmax ? vmake(g, Op::Splat, {ib_.entry_const(Ty::I64, INT64_MIN)}) : nullptr;
+        sign64_ = (!target_is_a64 && unsigned_i64_minmax) ? vmake(g, Op::Splat, {ib_.entry_const(Ty::I64, INT64_MIN)}) : nullptr;
         bool long_chain = false;
         for (const Reduction& r : reds_) long_chain |= r.minmax && lane_ == Ty::I64;
-        bool reduce_only = !reds_.empty() && vector_bytes_ == 32;
+        bool reduce_only = !reds_.empty() && rich();
         for (Inst* i : b->insts) reduce_only &= i->op != Op::Store;
         bool known = c.start->is_const() && c.bound->is_const();
         bool rest = known && const_span(c.start, c.bound) % (unroll * lanes) >= lanes;
@@ -2618,6 +2736,14 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                 bool uns = o == Op::Ult || o == Op::Ule || o == Op::Ugt || o == Op::Uge;
                 Inst* l = get(x->ops[0]);
                 Inst* r = get(x->ops[1]);
+                if constexpr (target_is_a64) {
+                    bool eq = o == Op::Eq || o == Op::Ne;
+                    bool swap = o == Op::Slt || o == Op::Sge || o == Op::Ult || o == Op::Uge;
+                    Inst* mk = vmake(v, eq ? Op::Eq : (uns ? Op::Ugt : Op::Sgt), {swap ? r : l, swap ? l : r});
+                    if (o == Op::Ne || o == Op::Sge || o == Op::Sle || o == Op::Uge || o == Op::Ule)
+                        mk = vmake(v, Op::Xor, {mk, get(ib_.entry_const(lane_, -1))});
+                    return mk;
+                }
                 if (uns) as_signed(x, o, l, r);
                 bool eq = o == Op::Eq || o == Op::Ne, swap = o == Op::Slt || o == Op::Sge;
                 Inst* mk = vmake(v, eq ? Op::Eq : Op::Sgt, {swap ? r : l, swap ? l : r});
@@ -2649,6 +2775,15 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     }
                     if (r.wide) {
                         Inst* x = get(r.val);
+                        if constexpr (target_is_a64) {
+                            bool sgn = r.wide->op == Op::SExt;
+                            Inst* lo = vb.make(Op::VOp, Ty::V128, {a, x});
+                            lo->imm = a64_vop_enc(sgn ? A64VOp::Saddw : A64VOp::Uaddw, Ty::I32);
+                            Inst* hi = vb.make(Op::VOp, Ty::V128, {lo, x});
+                            hi->imm = a64_vop_enc(sgn ? A64VOp::Saddw2 : A64VOp::Uaddw2, Ty::I32);
+                            acc_next[ri].push_back(hi);
+                            continue;
+                        }
                         Inst* h = r.wide->op == Op::SExt ? vmake(v, Op::Sar, {x, ib_.entry_const(Ty::I32, 31)})
                                                          : get(ib_.entry_const(Ty::I32, 0));
                         acc_next[ri].push_back(qop(v, 0xD4, a, qop(v, 0xD4, qop(v, 0x62, x, h), qop(v, 0x6A, x, h))));
@@ -2676,10 +2811,32 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                         src->mem = Ty::I64;
                         src->imm = splat_low_zero;
                     }
-                    int form = ls == 0 ? shift_ - 1 : ls == 1 ? shift_ + 1 : 5;
-                    Inst* w = vmake(v, Op::VOp, {src});
-                    w->imm = x86_vop_pmovx_ymm(ext_signed(i, ext_user(i, b)), form);
-                    put(i, w);
+                    if constexpr (target_is_a64) {
+                        bool sgn = ext_signed(i, ext_user(i, b));
+                        A64VOp vk = sgn ? A64VOp::Sxtl : A64VOp::Uxtl;
+                        Inst* w = src;
+                        if (i->mem == Ty::I8 && lane_ == Ty::I16) {
+                            w = vb.make(Op::VOp, Ty::V128, {w});
+                            w->imm = a64_vop_enc(vk, Ty::I8);
+                        } else if (i->mem == Ty::I8 && lane_ == Ty::I32) {
+                            Inst* w16 = vb.make(Op::VOp, Ty::V128, {w});
+                            w16->imm = a64_vop_enc(vk, Ty::I8);
+                            w = vb.make(Op::VOp, Ty::V128, {w16});
+                            w->imm = a64_vop_enc(vk, Ty::I16);
+                        } else if (i->mem == Ty::I16 && lane_ == Ty::I32) {
+                            w = vb.make(Op::VOp, Ty::V128, {w});
+                            w->imm = a64_vop_enc(vk, Ty::I16);
+                        } else if (i->mem == Ty::I32 && lane_ == Ty::I64) {
+                            w = vb.make(Op::VOp, Ty::V128, {w});
+                            w->imm = a64_vop_enc(vk, Ty::I32);
+                        }
+                        put(i, w);
+                    } else {
+                        int form = ls == 0 ? shift_ - 1 : ls == 1 ? shift_ + 1 : 5;
+                        Inst* w = vmake(v, Op::VOp, {src});
+                        w->imm = x86_vop_pmovx_ymm(ext_signed(i, ext_user(i, b)), form);
+                        put(i, w);
+                    }
                 } else if (i->op == Op::Load && arm_of(i)) {
                     Inst* a = addr_of(i->ops[0]);
                     Inst* l = vb.make(Op::VMem, vt_, {a, arm_mask(i)});
@@ -2707,38 +2864,57 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     Inst* l = vb.load(vt_, vt_, addr_of(i->ops[0]));
                     put(i, is_rev_access(i->ops[0], c.iv, b) ? lane_reverse(g, v, l) : l);
                 } else if (i->op == Op::Store && word_) {
-                    Inst* lo8 = is_byte(i->ops[1])
-                        ? get(i->ops[1]) : vmake(v, Op::And, {get(i->ops[1]), get(ib_.entry_const(Ty::I32, 0xFF))});
-                    Inst* l = vmake(v, Op::VOp, {lo8}, Ty::V128);
-                    l->imm = x86_vop_low128;
-                    Inst* h = vmake(v, Op::VOp, {lo8}, Ty::V128);
-                    h->imm = x86_vop_high128;
-                    Inst* pk = vmake(v, Op::VOp, {l, h}, Ty::V128);
-                    pk->imm = 0x67;
-                    vb.store(Ty::V128, addr_of(i->ops[0], 0), pk);
+                    if constexpr (target_is_a64) {
+                        Inst* pk = vb.make(Op::VOp, Ty::V128, {get(i->ops[1])});
+                        pk->imm = a64_vop_enc(A64VOp::Xtn, Ty::I8);
+                        vb.store(Ty::I64, addr_of(i->ops[0], 0), pk);
+                    } else {
+                        Inst* lo8 = is_byte(i->ops[1])
+                            ? get(i->ops[1]) : vmake(v, Op::And, {get(i->ops[1]), get(ib_.entry_const(Ty::I32, 0xFF))});
+                        Inst* l = vmake(v, Op::VOp, {lo8}, Ty::V128);
+                        l->imm = x86_vop_low128;
+                        Inst* h = vmake(v, Op::VOp, {lo8}, Ty::V128);
+                        h->imm = x86_vop_high128;
+                        Inst* pk = vmake(v, Op::VOp, {l, h}, Ty::V128);
+                        pk->imm = 0x67;
+                        vb.store(Ty::V128, addr_of(i->ops[0], 0), pk);
+                    }
                 } else if (i->op == Op::Store && narrowing_store(i)) {
                     bool b8 = i->mem == Ty::I8;
-                    u8 sel[32];
-                    for (int k = 0; k < 32; ++k) {
-                        int at = k & 15, n = b8 ? 4 : 8;
-                        sel[k] = at < n ? u8(b8 ? at * 4 : (at >> 1) * 4 + (at & 1)) : 0x80;
-                    }
-                    Inst* mk = local_vconst(f_, g, sel, 32, Ty::V256, Ty::I8);
-                    Inst* sh = vmake(v, Op::VOp, {get(i->ops[1]), mk});
-                    sh->imm = 0x00 | 1 << vop_map_shift | vop_l256 | vop_d256 | vop_x256 | vop_y256;
-                    Inst* lo = vmake(v, Op::VOp, {sh}, Ty::V128);
-                    lo->imm = x86_vop_low128;
-                    Inst* hi = vmake(v, Op::VOp, {sh}, Ty::V128);
-                    hi->imm = x86_vop_high128;
-                    Inst* both = vmake(v, Op::VOp, {lo, hi}, Ty::V128);
-                    both->imm = b8 ? 0x62 : 0x6C;
-                    Inst* a = addr_of(i->ops[0], shift_of(i->mem));
-                    if (b8) {
-                        Inst* q = vb.make(Op::VToInt, Ty::I64, {both});
-                        q->imm = i64(VToIntKind::Low64);
-                        vb.store(Ty::I64, a, q);
+                    if constexpr (target_is_a64) {
+                        Inst* n16 = vb.make(Op::VOp, Ty::V128, {get(i->ops[1])});
+                        n16->imm = a64_vop_enc(A64VOp::Xtn, Ty::I16);
+                        Inst* a = addr_of(i->ops[0], shift_of(i->mem));
+                        if (b8) {
+                            Inst* n8 = vb.make(Op::VOp, Ty::V128, {n16});
+                            n8->imm = a64_vop_enc(A64VOp::Xtn, Ty::I8);
+                            vb.store(Ty::I32, a, n8);
+                        } else {
+                            vb.store(Ty::I64, a, n16);
+                        }
                     } else {
-                        vb.store(Ty::V128, a, both);
+                        u8 sel[32];
+                        for (int k = 0; k < 32; ++k) {
+                            int at = k & 15, n = b8 ? 4 : 8;
+                            sel[k] = at < n ? u8(b8 ? at * 4 : (at >> 1) * 4 + (at & 1)) : 0x80;
+                        }
+                        Inst* mk = local_vconst(f_, g, sel, 32, Ty::V256, Ty::I8);
+                        Inst* sh = vmake(v, Op::VOp, {get(i->ops[1]), mk});
+                        sh->imm = 0x00 | 1 << vop_map_shift | vop_l256 | vop_d256 | vop_x256 | vop_y256;
+                        Inst* lo = vmake(v, Op::VOp, {sh}, Ty::V128);
+                        lo->imm = x86_vop_low128;
+                        Inst* hi = vmake(v, Op::VOp, {sh}, Ty::V128);
+                        hi->imm = x86_vop_high128;
+                        Inst* both = vmake(v, Op::VOp, {lo, hi}, Ty::V128);
+                        both->imm = b8 ? 0x62 : 0x6C;
+                        Inst* a = addr_of(i->ops[0], shift_of(i->mem));
+                        if (b8) {
+                            Inst* q = vb.make(Op::VToInt, Ty::I64, {both});
+                            q->imm = i64(VToIntKind::Low64);
+                            vb.store(Ty::I64, a, q);
+                        } else {
+                            vb.store(Ty::V128, a, both);
+                        }
                     }
                 } else if (i->op == Op::Store) {
                     Inst* x = get(i->ops[1]);
@@ -2779,10 +2955,30 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                            && is_ubyte(i->ops[0]->ops[1])) {
                     Inst* x = get(i->ops[0]->ops[0]);
                     Inst* y = get(i->ops[0]->ops[1]);
-                    Inst* avg = vmake(v, Op::VOp, {x, y});
-                    avg->imm = 0xE0 | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
-                    Inst* odd = vmake(v, Op::And, {vmake(v, Op::Xor, {x, y}), get(ib_.entry_const(Ty::I32, 1))});
-                    put(i, vmake(v, Op::Sub, {avg, odd}));
+                    if constexpr (target_is_a64) {
+                        Inst* avg = vb.make(Op::VOp, Ty::V128, {x, y});
+                        avg->imm = a64_vop_enc(A64VOp::UhAdd, Ty::I8);
+                        put(i, avg);
+                    } else {
+                        Inst* avg = vmake(v, Op::VOp, {x, y});
+                        avg->imm = 0xE0 | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
+                        Inst* odd = vmake(v, Op::And, {vmake(v, Op::Xor, {x, y}), get(ib_.entry_const(Ty::I32, 1))});
+                        put(i, vmake(v, Op::Sub, {avg, odd}));
+                    }
+                } else if (i->op == Op::Mul && target_is_a64) {
+                    if (lane_ == Ty::I64 && wide_mul(i, b)) {
+                        Inst* x = get(i->ops[0]);
+                        Inst* y = get(i->ops[1]);
+                        Inst* lx = vb.make(Op::VOp, Ty::V128, {x, x});
+                        lx->imm = a64_vop_enc(A64VOp::Uzp1, Ty::I32);
+                        Inst* ly = vb.make(Op::VOp, Ty::V128, {y, y});
+                        ly->imm = a64_vop_enc(A64VOp::Uzp1, Ty::I32);
+                        Inst* m = vb.make(Op::VOp, Ty::V128, {lx, ly});
+                        m->imm = a64_vop_enc(i->ops[0]->op == Op::SExt ? A64VOp::Smull : A64VOp::Umull, Ty::I32);
+                        put(i, m);
+                    } else {
+                        put(i, vmake(v, Op::Mul, {get(i->ops[0]), get(i->ops[1])}));
+                    }
                 } else if (i->op == Op::Mul && lane_ == Ty::I64 && !wide_mul(i, b)) {
                     Inst *x = get(i->ops[0]), *z = get(i->ops[1]);
                     Inst* k32 = ib_.entry_const(Ty::I64, 32);
@@ -2830,14 +3026,22 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     Op o = i->op;
                     Inst* l = get(i->ops[0]);
                     Inst* r = get(i->ops[1]);
-                    if (o >= Op::Ult) as_signed(i, o, l, r);
-                    bool swap = o == Op::Slt || o == Op::Sge;
-                    Inst* mk = vmake(v, Op::VOp, {swap ? r : l, swap ? l : r});
-                    bool eq = o == Op::Eq || o == Op::Ne;
-                    mk->imm = lane_ == Ty::I64 ? (eq ? x86_vop_pcmpeqq_ymm : x86_vop_pcmpgtq(true))
-                                               : x86_vop_pcmpd(eq, vt_ == Ty::V256);
+                    Inst* mk;
+                    if constexpr (target_is_a64) {
+                        bool eq = o == Op::Eq || o == Op::Ne;
+                        bool uns = o >= Op::Ult;
+                        bool swap = o == Op::Slt || o == Op::Sge || o == Op::Ult || o == Op::Uge;
+                        mk = vmake(v, eq ? Op::Eq : (uns ? Op::Ugt : Op::Sgt), {swap ? r : l, swap ? l : r});
+                    } else {
+                        if (o >= Op::Ult) as_signed(i, o, l, r);
+                        bool swap = o == Op::Slt || o == Op::Sge;
+                        mk = vmake(v, Op::VOp, {swap ? r : l, swap ? l : r});
+                        bool eq = o == Op::Eq || o == Op::Ne;
+                        mk->imm = lane_ == Ty::I64 ? (eq ? x86_vop_pcmpeqq_ymm : x86_vop_pcmpgtq(true))
+                                                   : x86_vop_pcmpd(eq, vt_ == Ty::V256);
+                    }
                     if (is_bval(i))
-                        mk = o == Op::Sge || o == Op::Sle || o == Op::Ne
+                        mk = o == Op::Sge || o == Op::Sle || o == Op::Ne || o == Op::Uge || o == Op::Ule
                             ? vmake(v, Op::Add, {mk, get(ib_.entry_const(lane_, 1))})
                             : vmake(v, Op::Sub, {get(ib_.entry_const(lane_, 0)), mk});
                     put(i, mk);
@@ -2846,55 +3050,94 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                 } else if (sat_[i->id] == 1) {
                     Inst *x, *y;
                     int k = sat_op(i, &x, &y);
-                    i64 ymm = vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0;
-                    auto op2 = [&](i64 imm, Inst* p, Inst* q) {
-                        Inst* r = vmake(v, Op::VOp, {get(p), get(q)});
-                        r->imm = imm | ymm;
-                        return r;
-                    };
-                    bool w = lane_ == Ty::I16;
-                    if (k == 4) {
-                        i64 mx = w ? 0xEE : 0x3C | 1 << vop_map_shift | vop_vex, mn = w ? 0xEA : 0x38 | 1 << vop_map_shift | vop_vex;
-                        put(i, vmake(v, Op::Sub, {op2(mx, x, y), op2(mn, x, y)}));
-                    } else if (k == 3) {
-                        put(i, vmake(v, Op::Or, {op2(0xD8 + w, x, y), op2(0xD8 + w, y, x)}));
-                    } else if (lane_unsigned(x) && lane_unsigned(y)) {
-                        put(i, op2((k == 2 ? 0xDC : 0xD8) + w, x, y));
-                    } else if (lane_ == Ty::I16) {
-                        Inst* y16 = nullptr;
-                        for (auto [from, to] : sat_y)
-                            if (from == y) y16 = to;
-                        if (!y16) {
-                            auto gb2 = ib_.before_terminator(g);
-                            Inst* big = gb2.make(Op::Ugt, Ty::I32, {y, ib_.entry_const(Ty::I32, 0xFFFF)});
-                            y16 = gb2.make(Op::Select, Ty::I32, {big, ib_.entry_const(Ty::I32, 0xFFFF), y});
-                            sat_y.push_back({y, y16});
+                    if constexpr (target_is_a64) {
+                        auto aop2 = [&](A64VOp vk, Inst* p, Inst* q) {
+                            Inst* r = vb.make(Op::VOp, Ty::V128, {get(p), get(q)});
+                            r->imm = a64_vop_enc(vk, lane_);
+                            return r;
+                        };
+                        if (k == 4) {
+                            put(i, vmake(v, Op::Sub, {aop2(A64VOp::SMax, x, y), aop2(A64VOp::SMin, x, y)}));
+                        } else if (k == 3) {
+                            put(i, vmake(v, Op::Or, {aop2(A64VOp::UqSub, x, y), aop2(A64VOp::UqSub, y, x)}));
+                        } else if (lane_unsigned(x) && lane_unsigned(y)) {
+                            put(i, aop2(k == 2 ? A64VOp::UqAdd : A64VOp::UqSub, x, y));
+                        } else if (lane_ == Ty::I16) {
+                            Inst* y16 = nullptr;
+                            for (auto [from, to] : sat_y)
+                                if (from == y) y16 = to;
+                            if (!y16) {
+                                auto gb2 = ib_.before_terminator(g);
+                                Inst* big = gb2.make(Op::Ugt, Ty::I32, {y, ib_.entry_const(Ty::I32, 0xFFFF)});
+                                y16 = gb2.make(Op::Select, Ty::I32, {big, ib_.entry_const(Ty::I32, 0xFFFF), y});
+                                sat_y.push_back({y, y16});
+                            }
+                            put(i, aop2(A64VOp::UqSub, x, y16));
+                        } else {
+                            Inst* m = aop2(A64VOp::UMax, x, y);
+                            put(i, vmake(v, Op::Sub, {m, get(y)}));
                         }
-                        Inst* r = vmake(v, Op::VOp, {get(x), get(y16)});
-                        r->imm = 0xD9 | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
-                        put(i, r);
                     } else {
-                        Inst* m = vmake(v, Op::VOp, {get(x), get(y)});
-                        m->imm = 0x3F | 1 << vop_map_shift | vop_vex | vop_l256 | vop_d256 | vop_x256 | vop_y256;
-                        put(i, vmake(v, Op::Sub, {m, get(y)}));
+                        i64 ymm = vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0;
+                        auto op2 = [&](i64 imm, Inst* p, Inst* q) {
+                            Inst* r = vmake(v, Op::VOp, {get(p), get(q)});
+                            r->imm = imm | ymm;
+                            return r;
+                        };
+                        bool w = lane_ == Ty::I16;
+                        if (k == 4) {
+                            i64 mx = w ? 0xEE : 0x3C | 1 << vop_map_shift | vop_vex, mn = w ? 0xEA : 0x38 | 1 << vop_map_shift | vop_vex;
+                            put(i, vmake(v, Op::Sub, {op2(mx, x, y), op2(mn, x, y)}));
+                        } else if (k == 3) {
+                            put(i, vmake(v, Op::Or, {op2(0xD8 + w, x, y), op2(0xD8 + w, y, x)}));
+                        } else if (lane_unsigned(x) && lane_unsigned(y)) {
+                            put(i, op2((k == 2 ? 0xDC : 0xD8) + w, x, y));
+                        } else if (lane_ == Ty::I16) {
+                            Inst* y16 = nullptr;
+                            for (auto [from, to] : sat_y)
+                                if (from == y) y16 = to;
+                            if (!y16) {
+                                auto gb2 = ib_.before_terminator(g);
+                                Inst* big = gb2.make(Op::Ugt, Ty::I32, {y, ib_.entry_const(Ty::I32, 0xFFFF)});
+                                y16 = gb2.make(Op::Select, Ty::I32, {big, ib_.entry_const(Ty::I32, 0xFFFF), y});
+                                sat_y.push_back({y, y16});
+                            }
+                            Inst* r = vmake(v, Op::VOp, {get(x), get(y16)});
+                            r->imm = 0xD9 | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
+                            put(i, r);
+                        } else {
+                            Inst* m = vmake(v, Op::VOp, {get(x), get(y)});
+                            m->imm = 0x3F | 1 << vop_map_shift | vop_vex | vop_l256 | vop_d256 | vop_x256 | vop_y256;
+                            put(i, vmake(v, Op::Sub, {m, get(y)}));
+                        }
                     }
                 } else if (Vec<const Inst*> parts; i->op == Op::Select && !arms_.both
-                           && (lane_ == Ty::I32 || (vector_bytes_ == 32 && (lane_ == Ty::I16 || lane_ == Ty::I8)))
+                           && (lane_ == Ty::I32 || (rich() && (lane_ == Ty::I16 || lane_ == Ty::I8 || (target_is_a64 && lane_ == Ty::I64))))
                            && i->ty == i->ops[1]->ty && !i->ops[0]->ops.empty()
                            && is_abs(i, i->ops[0]->ops[0], parts)) {
                     Inst* x = get(i->ops[0]->ops[0]);
-                    Inst* s = vector_bytes_ == 16 ? vmake(v, Op::Sar, {x, ib_.entry_const(Ty::I32, 31)}) : nullptr;
-                    Inst* r = s ? vmake(v, Op::Sub, {vmake(v, Op::Xor, {x, s}), s}) : vmake(v, Op::VOp, {x});
-                    if (!s)
-                        r->imm = (lane_ == Ty::I32 ? 0x1E : lane_ == Ty::I16 ? 0x1D : 0x1C) | 1 << vop_map_shift
-                            | vop_unary | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 : 0);
-                    put(i, r);
-                } else if (int d = vector_bytes_ == 32 && lane_ == Ty::I32 && !(arms_.both && i->ops[0] == arms_.both)
+                    if constexpr (target_is_a64) {
+                        Inst* r = vb.make(Op::VOp, Ty::V128, {x});
+                        r->imm = a64_vop_enc(A64VOp::Abs, lane_);
+                        put(i, r);
+                    } else {
+                        Inst* s = vector_bytes_ == 16 ? vmake(v, Op::Sar, {x, ib_.entry_const(Ty::I32, 31)}) : nullptr;
+                        Inst* r = s ? vmake(v, Op::Sub, {vmake(v, Op::Xor, {x, s}), s}) : vmake(v, Op::VOp, {x});
+                        if (!s)
+                            r->imm = (lane_ == Ty::I32 ? 0x1E : lane_ == Ty::I16 ? 0x1D : 0x1C) | 1 << vop_map_shift
+                                | vop_unary | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 : 0);
+                        put(i, r);
+                    }
+                } else if (int d = rich() && lane_ == Ty::I32 && !(arms_.both && i->ops[0] == arms_.both)
                                        ? select_minmax(i)
                                        : 0) {
-                    Inst* r = vmake(v, Op::VOp, {get(i->ops[1]), get(i->ops[2])});
-                    r->imm = d == 2 || d == -2 ? x86_vop_pmaxminud(d > 0, true) : x86_vop_pmaxminsd(d > 0, true);
-                    put(i, r);
+                    if constexpr (target_is_a64) {
+                        put(i, minmax(v, d, get(i->ops[1]), get(i->ops[2])));
+                    } else {
+                        Inst* r = vmake(v, Op::VOp, {get(i->ops[1]), get(i->ops[2])});
+                        r->imm = d == 2 || d == -2 ? x86_vop_pmaxminud(d > 0, true) : x86_vop_pmaxminsd(d > 0, true);
+                        put(i, r);
+                    }
                 } else if (i->op == Op::Select) {
                     Op co = i->ops[0]->op;
                     bool both = arms_.both && i->ops[0] == arms_.both;
@@ -2905,6 +3148,8 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     Inst* ys = i->ops[inverse ? 1 : 2];
                     if (ys->is_const(0)) {
                         put(i, vmake(v, Op::And, {x, sel_mask}));
+                    } else if constexpr (target_is_a64) {
+                        put(i, vmake(v, Op::Select, {sel_mask, x, y}));
                     } else if (vector_bytes_ == 32) {
                         Inst* bl = vmake(v, Op::VOp, {y, x, sel_mask});
                         bl->imm = x86_vop_pblendvb_ymm;
@@ -2920,17 +3165,29 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     Inst* x = get(i->ops[0]);
                     i64 k = i->ops[1]->imm;
                     if (w >= 3) {
-                        x = vmake(v, Op::VOp, {get(i->ops[0]->ops[0]), get(i->ops[0]->ops[1])});
-                        x->imm = (w == 3 ? 0xE4 : 0xE5) | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
+                        if constexpr (target_is_a64) {
+                            x = vb.make(Op::VOp, Ty::V128, {get(i->ops[0]->ops[0]), get(i->ops[0]->ops[1])});
+                            x->imm = a64_vop_enc(w == 3 ? A64VOp::UMulHi16 : A64VOp::SMulHi16, Ty::I16);
+                        } else {
+                            x = vmake(v, Op::VOp, {get(i->ops[0]->ops[0]), get(i->ops[0]->ops[1])});
+                            x->imm = (w == 3 ? 0xE4 : 0xE5) | (vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0);
+                        }
                         k -= 16;
                     }
                     put(i, k ? vmake(v, w & 1 ? Op::Shr : Op::Sar, {x, ib_.entry_const(i->ops[1]->ty, k)}) : x);
                 } else if ((i->op == Op::Shl || i->op == Op::Shr || i->op == Op::Sar) && !i->ops[1]->is_const()
                            && i->ops[1]->block == b) {
-                    Inst* sh = vmake(v, Op::VOp, {get(i->ops[0]), get(i->ops[1])});
-                    sh->imm = (i->op == Op::Shl ? 0x47 : i->op == Op::Shr ? 0x45 : 0x46) | 1 << vop_map_shift
-                        | (lane_ == Ty::I64 ? vop_w : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
-                    put(i, sh);
+                    if constexpr (target_is_a64) {
+                        Inst* sh = vb.make(Op::VOp, Ty::V128, {get(i->ops[0]), get(i->ops[1])});
+                        A64VOp vk = i->op == Op::Shl ? A64VOp::UShl : i->op == Op::Shr ? A64VOp::ShrVar : A64VOp::SarVar;
+                        sh->imm = a64_vop_enc(vk, lane_);
+                        put(i, sh);
+                    } else {
+                        Inst* sh = vmake(v, Op::VOp, {get(i->ops[0]), get(i->ops[1])});
+                        sh->imm = (i->op == Op::Shl ? 0x47 : i->op == Op::Shr ? 0x45 : 0x46) | 1 << vop_map_shift
+                            | (lane_ == Ty::I64 ? vop_w : 0) | vop_l256 | vop_d256 | vop_x256 | vop_y256;
+                        put(i, sh);
+                    }
                 } else if (i->op == Op::Shl || i->op == Op::Shr || i->op == Op::Sar) {
                     Inst* n = i->ops[1]->is_const() ? ib_.entry_const(i->ops[1]->ty, i->ops[1]->imm) : i->ops[1];
                     put(i, vmake(v, i->op, {get(i->ops[0]), n}));
@@ -2969,11 +3226,67 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                 return mb.make(op, reds_[r].phi->ty, {s, e});
             };
             Inst* vsum = acc_next[r][0];
-            for (int u = 1; u < copies; ++u)
-                vsum = reds_[r].minmax
-                    ? minmax(m, reds_[r].minmax, vsum, acc_next[r][u])
-                    : reds_[r].wide ? qop(m, 0xD4, vsum, acc_next[r][u])
-                    : vmake(m, reds_[r].count ? Op::Add : op, {vsum, acc_next[r][u]});
+            for (int u = 1; u < copies; ++u) {
+                if (reds_[r].minmax) {
+                    vsum = minmax(m, reds_[r].minmax, vsum, acc_next[r][u]);
+                } else if (reds_[r].wide) {
+                    if constexpr (target_is_a64) {
+                        Inst* s2 = mb.make(Op::Add, Ty::V128, {vsum, acc_next[r][u]});
+                        s2->mem = Ty::I64;
+                        vsum = s2;
+                    } else {
+                        vsum = qop(m, 0xD4, vsum, acc_next[r][u]);
+                    }
+                } else {
+                    vsum = vmake(m, reds_[r].count ? Op::Add : op, {vsum, acc_next[r][u]});
+                }
+            }
+            if constexpr (target_is_a64) {
+                if (reds_[r].wide) {
+                    Inst* e = sum_i64_lanes(f_, m, vsum);
+                    folded.push_back(mb.make(op, Ty::I64, {reds_[r].phi->ops[c.pre_idx], e}));
+                    continue;
+                }
+                if (reds_[r].zext && lane_ == Ty::I32) {
+                    Inst* lv = mb.make(Op::VOp, Ty::V128, {vsum});
+                    lv->imm = a64_vop_enc(A64VOp::UAddLV, Ty::I32);
+                    Inst* e = mb.make(Op::VToInt, Ty::I64, {lv});
+                    e->imm = i64(VToIntKind::Low64);
+                    folded.push_back(mb.make(op, Ty::I64, {reds_[r].phi->ops[c.pre_idx], e}));
+                    continue;
+                }
+                Inst* e = nullptr;
+                if (reds_[r].minmax && lane_ == Ty::I32) {
+                    int d = reds_[r].minmax;
+                    A64VOp vk = (d == 2 || d == -2) ? (d > 0 ? A64VOp::UMaxV : A64VOp::UMinV)
+                                                    : (d > 0 ? A64VOp::SMaxV : A64VOp::SMinV);
+                    Inst* h = mb.make(Op::VOp, Ty::V128, {vsum});
+                    h->imm = a64_vop_enc(vk, Ty::I32);
+                    e = mb.make(Op::VToInt, Ty::I32, {h});
+                    e->imm = i64(VToIntKind::Low32);
+                } else if (!reds_[r].minmax && op == Op::Add) {
+                    Inst* h = mb.make(Op::VOp, Ty::V128, {vsum});
+                    h->imm = a64_vop_enc(lane_ == Ty::I64 ? A64VOp::AddP : A64VOp::AddV, lane_);
+                    e = mb.make(Op::VToInt, lane_, {h});
+                    e->imm = i64(lane_ == Ty::I64 ? VToIntKind::Low64 : VToIntKind::Low32);
+                } else {
+                    Inst* t = mb.make(Op::VOp, Ty::V128, {vsum, vsum});
+                    t->imm = a64_vop_enc(A64VOp::Ext, Ty::I8, 8);
+                    vsum = reds_[r].minmax ? minmax(m, reds_[r].minmax, vsum, t, Ty::V128)
+                                           : vmake(m, op, {vsum, t}, Ty::V128);
+                    if (lane_ == Ty::I32) {
+                        Inst* t2 = mb.make(Op::VOp, Ty::V128, {vsum});
+                        t2->imm = a64_vop_enc(A64VOp::Rev64, Ty::I32);
+                        vsum = vmake(m, op, {vsum, t2}, Ty::V128);
+                    }
+                    e = mb.make(Op::VToInt, lane_, {vsum});
+                    e->imm = i64(lane_ == Ty::I64 ? VToIntKind::Low64 : VToIntKind::Low32);
+                }
+                Inst* s = fold_lane(e, reds_[r].phi->ops[c.pre_idx]);
+                if (Inst* x = reds_[r].ext) s = mb.make(x->op, Ty::I32, {s});
+                folded.push_back(s);
+                continue;
+            }
             i64 n_lanes = lanes;
             if (reds_[r].wide || (reds_[r].zext && lane_ == Ty::I32 && vt_ == Ty::V256)) {
                 auto un = [&](Inst* x, Ty t, i64 enc) {
@@ -4064,8 +4377,20 @@ class SadVectorizer {
         }
         if (m_) {
             macc->mem = Ty::I8;
-            Inst* ad = vop(vb, vt_, {vop(vb, vt_, {la, lb}, 0xD8 | wide), vop(vb, vt_, {lb, la}, 0xD8 | wide)}, 0xEB | wide);
-            macc1 = vop(vb, vt_, {macc, ad}, (max_ ? 0xDE : 0xDA) | wide);
+            Inst* ad;
+            if constexpr (target_is_a64) {
+                Inst* d1 = vb.make(Op::VOp, Ty::V128, {la, lb});
+                d1->imm = a64_vop_enc(A64VOp::UqSub, Ty::I8);
+                Inst* d2 = vb.make(Op::VOp, Ty::V128, {lb, la});
+                d2->imm = a64_vop_enc(A64VOp::UqSub, Ty::I8);
+                ad = vb.make(Op::Or, Ty::V128, {d1, d2});
+                ad->mem = Ty::I8;
+                macc1 = vb.make(Op::VOp, Ty::V128, {macc, ad});
+                macc1->imm = a64_vop_enc(max_ ? A64VOp::UMax : A64VOp::UMin, Ty::I8);
+            } else {
+                ad = vop(vb, vt_, {vop(vb, vt_, {la, lb}, 0xD8 | wide), vop(vb, vt_, {lb, la}, 0xD8 | wide)}, 0xEB | wide);
+                macc1 = vop(vb, vt_, {macc, ad}, (max_ ? 0xDE : 0xDA) | wide);
+            }
             set_operands(macc, {splat(max_ ? 0 : -1), macc1});
         }
         Inst* jv2 = vector_latch(f_, c, g, v, m, jv, vb_, c.bound, vb_ - 1);
@@ -4079,11 +4404,16 @@ class SadVectorizer {
         }
         if (m_) {
             Inst* h = macc1;
-            i64 op = max_ ? 0xDE : 0xDA;
-            if (vt_ == Ty::V256)
-                h = vop(mb, Ty::V128, {vop(mb, Ty::V128, {h}, x86_vop_low128), vop(mb, Ty::V128, {h}, x86_vop_high128)}, op);
-            for (i64 sh : {8, 4, 2, 1})
-                h = vop(mb, Ty::V128, {h, vop(mb, Ty::V128, {h}, 0x73 | vop_ext_form | 3 << vop_ext_shift | vop_has_imm | sh << vop_imm_shift)}, op);
+            if constexpr (target_is_a64) {
+                h = mb.make(Op::VOp, Ty::V128, {h});
+                h->imm = a64_vop_enc(max_ ? A64VOp::UMaxV : A64VOp::UMinV, Ty::I8);
+            } else {
+                i64 op = max_ ? 0xDE : 0xDA;
+                if (vt_ == Ty::V256)
+                    h = vop(mb, Ty::V128, {vop(mb, Ty::V128, {h}, x86_vop_low128), vop(mb, Ty::V128, {h}, x86_vop_high128)}, op);
+                for (i64 sh : {8, 4, 2, 1})
+                    h = vop(mb, Ty::V128, {h, vop(mb, Ty::V128, {h}, 0x73 | vop_ext_form | 3 << vop_ext_shift | vop_has_imm | sh << vop_imm_shift)}, op);
+            }
             Inst* e = mb.make(Op::VToInt, Ty::I32, {h});
             e->imm = i64(VToIntKind::Low32);
             e = mb.make(Op::And, Ty::I32, {e, ib_.entry_const(Ty::I32, 255)});
@@ -4127,7 +4457,7 @@ class SearchVectorizer {
     int shift_ = 0;
     Ty vt_;
     bool stop_eq_ = false;
-    static constexpr int min_shift = 1;
+    static constexpr int min_shift = target_is_a64 ? 0 : 1;
     static constexpr i64 prologue_bytes = 64;
     Inst *lcmp_ = nullptr;
     Block* exit_ = nullptr;
@@ -4149,10 +4479,15 @@ class SearchVectorizer {
         Inst* k = c->ops[1];
         if (k->block == h_ || (latch_ && k->block == latch_) || k->ty != Ty::I32) return false;
         if (shift_ < 2) {
-            if (!k->is_const()) return false;
-            i64 lo = load_->mem_signed ? -(i64{1} << (8 << shift_) >> 1) : 0;
-            i64 hi = load_->mem_signed ? (i64{1} << (8 << shift_) >> 1) - 1 : (i64{1} << (8 << shift_)) - 1;
-            if (k->imm < lo || k->imm > hi) return false;
+            bool narrowed_var = target_is_a64
+                && ((shift_ == 0 && (load_->mem_signed ? k->op == Op::SExt8 : k->op == Op::ZExt8))
+                    || (shift_ == 1 && (load_->mem_signed ? k->op == Op::SExt16 : k->op == Op::ZExt16)));
+            if (!k->is_const() && !narrowed_var) return false;
+            if (k->is_const()) {
+                i64 lo = load_->mem_signed ? -(i64{1} << (8 << shift_) >> 1) : 0;
+                i64 hi = load_->mem_signed ? (i64{1} << (8 << shift_) >> 1) - 1 : (i64{1} << (8 << shift_)) - 1;
+                if (k->imm < lo || k->imm > hi) return false;
+            }
         }
         key_ = k;
         *true_is_eq = c->op == Op::Eq;
@@ -4258,34 +4593,56 @@ class SearchVectorizer {
         Inst* end = gb.make(Op::Add, Ty::I64, {base_, shift_ ? gb.make(Op::Shl, Ty::I64, {bound_, c64(shift_)}) : bound_});
         Inst* last = gb.make(Op::Add, Ty::I64, {bound_, c64(-1)});
         Inst* blk0 = gb.make(Op::And, Ty::I64, {a0, c64(-vb_)});
-        Inst* first = gb.make(
-            Op::Shl, Ty::I32, {c32(-1), gb.make(Op::Trunc, Ty::I32, {gb.make(Op::And, Ty::I64, {a0, c64(vb_ - 1)})})}
-        );
-        i64 lane_bits = 8 << shift_;
-        Inst* k32 = key_;
-        if (shift_ < 2) {
-            i64 m = (i64{1} << lane_bits) - 1;
-            i64 rep = shift_ == 0 ? 0x01010101 : 0x00010001;
-            k32 = c32((key_->imm & m) * rep);
+        Ty lane = shift_ == 0 ? Ty::I8 : shift_ == 1 ? Ty::I16 : Ty::I32;
+        Inst* ksplat;
+        if constexpr (target_is_a64) {
+            ksplat = gb.make(Op::Splat, vt_, {key_});
+            ksplat->mem = lane;
+        } else {
+            i64 lane_bits = 8 << shift_;
+            Inst* k32 = key_;
+            if (shift_ < 2) {
+                i64 m = (i64{1} << lane_bits) - 1;
+                i64 rep = shift_ == 0 ? 0x01010101 : 0x00010001;
+                k32 = c32((key_->imm & m) * rep);
+            }
+            ksplat = gb.make(Op::Splat, vt_, {k32});
+            ksplat->mem = Ty::I32;
         }
-        Inst* ksplat = gb.make(Op::Splat, vt_, {k32});
-        ksplat->mem = Ty::I32;
+        Inst* first;
+        if constexpr (target_is_a64) {
+            Inst* off = gb.make(Op::Shl, Ty::I64, {gb.make(Op::And, Ty::I64, {a0, c64(15)}), c64(2)});
+            first = gb.make(Op::Shl, Ty::I64, {c64(-1), off});
+        } else {
+            first = gb.make(
+                Op::Shl, Ty::I32, {c32(-1), gb.make(Op::Trunc, Ty::I32, {gb.make(Op::And, Ty::I64, {a0, c64(vb_ - 1)})})}
+            );
+        }
         gb.end(nullptr, v);
         auto vb = ib_.at_end(v);
         Inst* blk = vb.make(Op::Phi, Ty::I64);
-        Inst* fm = vb.make(Op::Phi, Ty::I32);
+        Inst* fm = vb.make(Op::Phi, target_is_a64 ? Ty::I64 : Ty::I32);
         Inst* x = vb.load(vt_, vt_, blk);
-        Ty lane = shift_ == 0 ? Ty::I8 : shift_ == 1 ? Ty::I16 : Ty::I32;
         Inst* eq = vb.make(Op::Eq, vt_, {x, ksplat});
         eq->mem = lane;
-        Inst* bits = vb.make(Op::VToInt, Ty::I32, {eq});
-        bits->imm = i64(VToIntKind::MoveMaskB);
-        if (!stop_eq_) bits = vb.make(Op::Xor, Ty::I32, {bits, c32(vb_ == 32 ? -1 : 0xFFFF)});
-        Inst* stop = vb.make(Op::And, Ty::I32, {bits, fm});
+        Inst* stop;
+        if constexpr (target_is_a64) {
+            Inst* sh = vb.make(Op::VOp, Ty::V128, {eq});
+            sh->imm = a64_vop_enc(A64VOp::MoveMaskShrn, Ty::I8);
+            Inst* bits = vb.make(Op::VToInt, Ty::I64, {sh});
+            bits->imm = i64(VToIntKind::Low64);
+            if (!stop_eq_) bits = vb.make(Op::Xor, Ty::I64, {bits, c64(-1)});
+            stop = vb.make(Op::And, Ty::I64, {bits, fm});
+        } else {
+            Inst* bits = vb.make(Op::VToInt, Ty::I32, {eq});
+            bits->imm = i64(VToIntKind::MoveMaskB);
+            if (!stop_eq_) bits = vb.make(Op::Xor, Ty::I32, {bits, c32(vb_ == 32 ? -1 : 0xFFFF)});
+            stop = vb.make(Op::And, Ty::I32, {bits, fm});
+        }
         Inst* blk1 = vb.make(Op::Add, Ty::I64, {blk, c64(vb_)});
-        vb.end(vb.make(Op::Ne, Ty::I32, {stop, c32(0)}), fnd, nx);
+        vb.end(vb.make(Op::Ne, Ty::I32, {stop, target_is_a64 ? c64(0) : c32(0)}), fnd, nx);
         set_operands(blk, {blk0, blk1});
-        set_operands(fm, {first, c32(-1)});
+        set_operands(fm, {first, target_is_a64 ? c64(-1) : c32(-1)});
         v->preds = {g, nx};
         IRBuilder nb(f_, nx);
         nb.end(nb.make(Op::Ult, Ty::I32, {blk1, end}), v, none);
@@ -4294,7 +4651,10 @@ class SearchVectorizer {
         IRBuilder(f_, none).end(nullptr, h_);
         IRBuilder fb(f_, fnd);
         fnd->preds = {v};
-        Inst* hit = fb.make(Op::Add, Ty::I64, {blk, fb.make(Op::ZExt, Ty::I64, {fb.make(Op::Ctz, Ty::I32, {stop})})});
+        Inst* byte_off = target_is_a64
+            ? fb.make(Op::Shr, Ty::I64, {fb.make(Op::Ctz, Ty::I64, {stop}), c64(2)})
+            : fb.make(Op::ZExt, Ty::I64, {fb.make(Op::Ctz, Ty::I32, {stop})});
+        Inst* hit = fb.make(Op::Add, Ty::I64, {blk, byte_off});
         Inst* e = fb.make(Op::Sub, Ty::I64, {hit, base_});
         if (shift_) e = fb.make(Op::Sar, Ty::I64, {e, c64(shift_)});
         e = fb.make(Op::Select, Ty::I64, {fb.make(Op::Slt, Ty::I32, {e, bound_}), e, last});
@@ -5029,9 +5389,279 @@ static void undo_byte_records(Block* b, RecordRewrite& rw, bool vectorized) {
     rw = {};
 }
 
+// ARM64 NEON widening multiply-accumulate & DotProd recognizer:
+//   - int8/uint8  * int8/uint8  -> int32 (sdot.4s / udot.4s, or sxtl/uxtl + smlal/umlal on ARMv8.1)
+//   - int16/uint16 * int16/uint16 -> int32/int64 (Q1.15 smlal.4s + smlal2.4s)
+//   - int32/uint32 * int32/uint32 -> int64 (smlal.2d + smlal2.2d, e.g. scaled fixed-point MAC)
+#ifdef FTL_ARCH_A64
+class DotProdVectorizer {
+   public:
+    DotProdVectorizer(Function& f, bool dotprod) : f_(f), dotprod_(dotprod) {}
+    bool run() {
+        if constexpr (!target_is_a64) return false;
+        return each_loop_block(f_, [&](Block* b) {
+            CountedLoop c;
+            if (!match(b, c)) return false;
+            if (Facts::on) [[unlikely]] Facts::vectorized(f_, b, "widening dot product");
+            return transform(c), true;
+        });
+    }
+
+   private:
+    struct Term {
+        Inst* phi;
+        Inst* upd;
+        Inst* mul;
+        Inst* la;
+        Inst* lb;
+        Inst* base_a;
+        Inst* base_b;
+        Op acc_op; // Add or Sub
+        bool is_signed;
+    };
+    Function& f_;
+    IRBuilder ib_{f_};
+    bool dotprod_;
+    Ty elem_ = Ty::None;
+    Ty acc_ty_ = Ty::None;
+    int shift_ = 0;
+    Vec<Term> terms_;
+
+    static int elem_shift(Ty t) { return t == Ty::I8 ? 0 : t == Ty::I16 ? 1 : t == Ty::I32 ? 2 : -1; }
+
+    static bool unpack_load(Inst* x, Block* b, Ty& mem, bool& sgn, Inst*& ld, Vec<const Inst*>& ok) {
+        if (x->block != b) return false;
+        if (x->op == Op::SExt || x->op == Op::ZExt) {
+            Inst* inner = x->ops[0];
+            if (inner->block != b || inner->op != Op::Load) return false;
+            if (inner->mem == Ty::I32 && inner->ty == Ty::I32) {
+                ok.push_back(x);
+                ok.push_back(inner);
+                mem = Ty::I32;
+                sgn = x->op == Op::SExt;
+                ld = inner;
+                return true;
+            }
+            if ((inner->mem == Ty::I8 || inner->mem == Ty::I16) && inner->ty == Ty::I32) {
+                if (x->op == Op::ZExt && inner->mem_signed) return false;
+                ok.push_back(x);
+                ok.push_back(inner);
+                mem = inner->mem;
+                sgn = inner->mem_signed;
+                ld = inner;
+                return true;
+            }
+            return false;
+        }
+        if (x->op == Op::Load && (x->mem == Ty::I8 || x->mem == Ty::I16 || x->mem == Ty::I32)) {
+            if (x->mem == Ty::I32 && x->ty != Ty::I64) return false;
+            ok.push_back(x);
+            mem = x->mem;
+            sgn = x->mem_signed;
+            ld = x;
+            return true;
+        }
+        return false;
+    }
+
+    static bool fwd_addr(Inst* a, Inst* iv, Block* b, int sh, Inst*& base, Vec<const Inst*>& ok) {
+        IndexAddr d = decompose(a, iv, b);
+        if (!d.take(d.fwd(sh), &base)) return false;
+        ok.push_back(a);
+        if (a->op == Op::Add) {
+            Inst* off = a->ops[0] == base ? a->ops[1] : a->ops[0];
+            if (off->block == b && off != iv) ok.push_back(off);
+        }
+        return true;
+    }
+
+    bool match(Block* b, CountedLoop& c) {
+        terms_.clear();
+        if (!counted_loop(b, c) || (c.cmp->op != Op::Slt && c.cmp->op != Op::Ult) || c.step != 1
+            || c.next->ty != Ty::I64 || c.bound->ty != Ty::I64 || tiny_trip(c.start, c.bound))
+            return false;
+        Vec<const Inst*> ok = {c.iv, c.next, c.cmp, b->terminator()};
+        elem_ = Ty::None;
+        acc_ty_ = Ty::None;
+        for (Inst* i : b->insts) {
+            if (i->op != Op::Phi || i == c.iv) continue;
+            if (i->ty != Ty::I32 && i->ty != Ty::I64) return false;
+            if (acc_ty_ == Ty::None) acc_ty_ = i->ty;
+            else if (acc_ty_ != i->ty) return false;
+            Inst* u = i->ops[c.back_idx];
+            if (u->block != b || (u->op != Op::Add && u->op != Op::Sub)) return false;
+            Inst* prod = nullptr;
+            if (u->ops[0] == i) prod = u->ops[1];
+            else if (u->ops[1] == i && u->op == Op::Add) prod = u->ops[0];
+            else return false;
+            Inst* ext_prod = nullptr;
+            if (i->ty == Ty::I64 && (prod->op == Op::SExt || prod->op == Op::ZExt) && prod->block == b
+                && prod->ops[0]->op == Op::Mul && prod->ops[0]->ty == Ty::I32) {
+                ext_prod = prod;
+                prod = prod->ops[0];
+            }
+            if (prod->block != b || prod->op != Op::Mul) return false;
+            Ty ma = Ty::None, mb = Ty::None;
+            bool sa = false, sb = false;
+            Inst *la = nullptr, *lb = nullptr;
+            if (!unpack_load(prod->ops[0], b, ma, sa, la, ok) || !unpack_load(prod->ops[1], b, mb, sb, lb, ok))
+                return false;
+            if (ma != mb || sa != sb) return false;
+            if (ext_prod) {
+                // Only safe when widening product cannot overflow 32-bit before ext: i8*i8 fits in [-16384..65025],
+                // i16*i16 fits in signed/unsigned 32-bit iff signedness matches ext_prod.
+                if (ma == Ty::I32) return false;
+                if (ma == Ty::I16 && (sa != (ext_prod->op == Op::SExt))) return false;
+                if (ma == Ty::I8 && sa && ext_prod->op == Op::ZExt) return false;
+                ok.push_back(ext_prod);
+            }
+            if (ma == Ty::I8 && i->ty == Ty::I64) return false; // leave i8->i64 unless explicit; avoid i32 sdot overflow
+            if (ma == Ty::I32 && i->ty != Ty::I64) return false;
+            if (elem_ == Ty::None) elem_ = ma, shift_ = elem_shift(ma);
+            else if (elem_ != ma) return false;
+            Inst *ba = nullptr, *bb = nullptr;
+            if (!fwd_addr(la->ops[0], c.iv, b, shift_, ba, ok) || !fwd_addr(lb->ops[0], c.iv, b, shift_, bb, ok))
+                return false;
+            ok.push_back(i);
+            ok.push_back(u);
+            ok.push_back(prod);
+            terms_.push_back({i, u, prod, la, lb, ba, bb, u->op, sa});
+        }
+        if (terms_.empty() || terms_.size() > 4) return false;
+        for (Inst* i : b->insts)
+            if (!contains(ok, i)) return false;
+        bool guarded = c.exit->preds.size() != 1;
+        for (Block* x : f_.blocks) {
+            if (x == b) continue;
+            for (Inst* i : x->insts)
+                for (Inst* o : i->ops)
+                    if (o->block == b) {
+                        bool is_upd = any_of(terms_, [&](const Term& t) { return t.upd == o; });
+                        if (!is_upd || (guarded && !(x == c.exit && i->op == Op::Phi))) return false;
+                    }
+        }
+        // Check reduction phis are only used by their own updates
+        for (Inst* i : b->insts)
+            for (Inst* o : i->ops)
+                for (const Term& t : terms_)
+                    if (o == t.phi && i != t.upd) return false;
+        return true;
+    }
+
+    void transform(const CountedLoop& c) {
+        Block* b = c.body;
+        auto [g, v, m, gb, vb, mb] = VectorFrame(f_);
+        const i64 lanes = 16 / i64(ty_size(elem_)); // 16 for i8, 8 for i16, 4 for i32
+        const i64 unroll_n = (terms_.size() == 1) ? 4 : (terms_.size() == 2 ? 2 : 1);
+        const i64 step = lanes * unroll_n;
+        enter_guard(c, g);
+        Inst* trip = gb.make(Op::Sub, Ty::I64, {c.bound, c.start});
+        Inst* ok = guard_trip_wrap(
+            f_, g, gb.make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, step)}), c.bound, c.start
+        );
+        if (c.cmp->op == Op::Ult) ok = and_nonnegative(f_, g, ok, c);
+        gb.end(ok, v, b);
+
+        Inst* zero = gb.make(Op::Splat, Ty::V128, {ib_.entry_const(Ty::I64, 0)});
+        zero->mem = Ty::I64;
+        Inst* jv = ib_.at_end(v).make(Op::Phi, Ty::I64);
+        v->preds = {g, v};
+        Vec<Vec<Inst*>> acc(terms_.size()), acc_next(terms_.size());
+        for (usize ti = 0; ti < terms_.size(); ++ti)
+            for (i64 u = 0; u < unroll_n; ++u) {
+                Inst* p = ib_.at_end(v).make(Op::Phi, Ty::V128, {zero});
+                p->mem = acc_ty_;
+                acc[ti].push_back(p);
+            }
+
+        Inst* off = shift_ ? vb.make(Op::Shl, Ty::I64, {jv, ib_.entry_const(Ty::I64, shift_)}) : jv;
+        auto vop = [&](IRBuilder& at, A64VOp vk, Ty lane, InitList<Inst*> ops) {
+            Inst* r = at.make(Op::VOp, Ty::V128, ops);
+            r->imm = a64_vop_enc(vk, lane);
+            return r;
+        };
+        for (i64 u = 0; u < unroll_n; ++u) {
+            Vec<Pair<Inst*, Inst*>> loaded;
+            auto load_vec = [&](Inst* base) -> Inst* {
+                for (auto [kb, lv] : loaded)
+                    if (kb == base) return lv;
+                Inst* p = vb.make(Op::Add, Ty::I64, {base, off});
+                if (u) p = vb.make(Op::Add, Ty::I64, {p, ib_.entry_const(Ty::I64, 16 * u)});
+                Inst* lv = vb.load(Ty::V128, Ty::V128, p);
+                loaded.push_back({base, lv});
+                return lv;
+            };
+            for (usize ti = 0; ti < terms_.size(); ++ti) {
+                const Term& tm = terms_[ti];
+                Inst* va = load_vec(tm.base_a);
+                Inst* vbv = load_vec(tm.base_b);
+                Inst* cur = acc[ti][usize(u)];
+                if (elem_ == Ty::I8) {
+                    if (dotprod_) {
+                        cur = vop(vb, tm.is_signed ? A64VOp::Sdot : A64VOp::Udot, Ty::I8, {cur, va, vbv});
+                    } else {
+                        A64VOp ext_lo = tm.is_signed ? A64VOp::Sxtl : A64VOp::Uxtl;
+                        A64VOp ext_hi = tm.is_signed ? A64VOp::Sxtl2 : A64VOp::Uxtl2;
+                        A64VOp mlal_lo = tm.is_signed ? A64VOp::Smlal : A64VOp::Umlal;
+                        A64VOp mlal_hi = tm.is_signed ? A64VOp::Smlal2 : A64VOp::Umlal2;
+                        Inst* a_lo = vop(vb, ext_lo, Ty::I8, {va});
+                        Inst* b_lo = vop(vb, ext_lo, Ty::I8, {vbv});
+                        cur = vop(vb, mlal_lo, Ty::I16, {cur, a_lo, b_lo});
+                        cur = vop(vb, mlal_hi, Ty::I16, {cur, a_lo, b_lo});
+                        Inst* a_hi = vop(vb, ext_hi, Ty::I8, {va});
+                        Inst* b_hi = vop(vb, ext_hi, Ty::I8, {vbv});
+                        cur = vop(vb, mlal_lo, Ty::I16, {cur, a_hi, b_hi});
+                        cur = vop(vb, mlal_hi, Ty::I16, {cur, a_hi, b_hi});
+                    }
+                } else if (elem_ == Ty::I16 && acc_ty_ == Ty::I32) {
+                    cur = vop(vb, tm.is_signed ? A64VOp::Smlal : A64VOp::Umlal, Ty::I16, {cur, va, vbv});
+                    cur = vop(vb, tm.is_signed ? A64VOp::Smlal2 : A64VOp::Umlal2, Ty::I16, {cur, va, vbv});
+                } else if (elem_ == Ty::I16 && acc_ty_ == Ty::I64) {
+                    Inst* p0 = vop(vb, tm.is_signed ? A64VOp::Smull : A64VOp::Umull, Ty::I16, {va, vbv});
+                    Inst* p1 = vop(vb, tm.is_signed ? A64VOp::Smull2 : A64VOp::Umull2, Ty::I16, {va, vbv});
+                    A64VOp addw = tm.is_signed ? A64VOp::Saddw : A64VOp::Uaddw;
+                    A64VOp addw2 = tm.is_signed ? A64VOp::Saddw2 : A64VOp::Uaddw2;
+                    cur = vop(vb, addw, Ty::I32, {cur, p0});
+                    cur = vop(vb, addw2, Ty::I32, {cur, p0});
+                    cur = vop(vb, addw, Ty::I32, {cur, p1});
+                    cur = vop(vb, addw2, Ty::I32, {cur, p1});
+                } else {
+                    // elem_ == Ty::I32, acc_ty_ == Ty::I64
+                    cur = vop(vb, tm.is_signed ? A64VOp::Smlal : A64VOp::Umlal, Ty::I32, {cur, va, vbv});
+                    cur = vop(vb, tm.is_signed ? A64VOp::Smlal2 : A64VOp::Umlal2, Ty::I32, {cur, va, vbv});
+                }
+                acc_next[ti].push_back(cur);
+            }
+        }
+        for (usize ti = 0; ti < terms_.size(); ++ti)
+            for (i64 u = 0; u < unroll_n; ++u) add_operand(acc[ti][usize(u)], acc_next[ti][usize(u)]);
+
+        Inst* jv2 = vector_latch(f_, c, g, v, m, jv, step, c.bound, step - 1);
+        Vec<Inst*> upd, folded;
+        for (usize ti = 0; ti < terms_.size(); ++ti) {
+            Inst* vsum = acc_next[ti][0];
+            for (i64 u = 1; u < unroll_n; ++u) {
+                Inst* s = mb.make(Op::Add, Ty::V128, {vsum, acc_next[ti][usize(u)]});
+                s->mem = acc_ty_;
+                vsum = s;
+            }
+            Inst* h = vop(mb, acc_ty_ == Ty::I64 ? A64VOp::AddP : A64VOp::AddV, acc_ty_, {vsum});
+            Inst* e = mb.make(Op::VToInt, acc_ty_, {h});
+            e->imm = i64(acc_ty_ == Ty::I64 ? VToIntKind::Low64 : VToIntKind::Low32);
+            Inst* res = mb.make(terms_[ti].acc_op, acc_ty_, {terms_[ti].phi->ops[c.pre_idx], e});
+            upd.push_back(terms_[ti].upd);
+            folded.push_back(res);
+        }
+        continue_scalar(f_, c, g, m, jv2, Op::Slt, c.bound);
+        for (usize ti = 0; ti < terms_.size(); ++ti) add_operand(terms_[ti].phi, folded[ti]);
+        join_exit(f_, c, m, upd, folded);
+    }
+};
+#endif
+
 bool vectorize_byte_row(Function& f, Block* b) { return SadVectorizer(f, false).run_block(b); }
 
-bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
+bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size, bool dotprod) {
     if (f.rpo_epoch == f.cfg_epoch) {
         auto near = [](const Block* h, const Block* l) {
             return any_of(h->succs, [&](const Block* x) {
@@ -5045,7 +5675,8 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
             }))
             return false;
     }
-    if constexpr (!target_has_x86_vector_ops) return FloatVectorizer(f, false, false, false).run();
+    if constexpr (!target_has_x86_vector_ops && !target_is_a64)
+        return FloatVectorizer(f, false, false, false).run();
     i32 id0 = f.next_id;
     Vec<Narrowed> narrowed;
     narrow_truncated_arith(f, narrowed);
@@ -5063,10 +5694,16 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
     bool merged = merge_second_counters(f);
     merged |= offset_latch_tests(f);
     merged |= select_index_loads(f);
-    if (avx2) merged |= choose_addends(f);
+    if (avx2 || target_is_a64) merged |= choose_addends(f);
     if (merged) eliminate_dead_code(f);
-    bool float_changed = FloatVectorizer(f, avx2, zmm, fma).run();
-    bool pattern_changed = SadVectorizer(f, avx2).run();
+    bool float_changed = FloatVectorizer(f, avx2, zmm, fma || target_is_a64).run();
+    bool pattern_changed = false;
+#ifdef FTL_ARCH_A64
+    pattern_changed |= DotProdVectorizer(f, dotprod).run();
+#else
+    (void)dotprod;
+#endif
+    pattern_changed |= SadVectorizer(f, avx2).run();
     if (avx2) pattern_changed |= InterleaveVectorizer(f).run();
     bool int_changed = IntVectorizer(f, avx2, size).run();
     int_changed |= SearchVectorizer(f, avx2).run();
@@ -5088,7 +5725,7 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
             else undo_loop_rewrite(dl);
         }
     }
-    {
+    if constexpr (target_has_x86_vector_ops) {
         Optional<IntVectorizer> iv;
         RecordRewrite rw;
         for (usize bi = 0, nb = f.blocks.size(); bi < nb; ++bi) {
@@ -5101,7 +5738,7 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
             undo_byte_records(c.body, rw, vectorized);
         }
     }
-    if (avx2) {
+    if (avx2 || target_is_a64) {
         Vec<u8> arm;
         FlatLoop fl;
         ValueChain vc;
@@ -5118,10 +5755,10 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
             bool vectorized = false;
             FlatArms arms{&arm, fl.cond, fl.cond2, fl.cond2 ? fl.br->ops[0] : nullptr};
             if (fl.cond->op < Op::FEq || fl.cond->op > Op::FGe) {
-                if (!iv) iv.emplace(f, true, size);
+                if (!iv) iv.emplace(f, avx2, size);
                 vectorized = iv->run_flat(fl.h, arms);
             } else if (!zmm) {
-                if (!fv) fv.emplace(f, true, false, fma);
+                if (!fv) fv.emplace(f, avx2, false, fma || target_is_a64);
                 vectorized = fv->run_flat(fl.h, arms);
             }
             unflatten_loop(fl, arm);

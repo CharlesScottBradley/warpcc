@@ -415,7 +415,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (Facts::on) [[unlikely]] Facts::loops_seen(f);
         u64 isa = isa_of(m.isa, f);
         if (target_vector_bits
-            && GATED(loops, vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), m.optimize_size))) {
+            && GATED(loops, vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), m.optimize_size,
+                                            (isa & A64DotProd) != 0))) {
             simplify(f);
             fold_constant_branches(f);
             eliminate_dead_code(f);
@@ -464,11 +465,13 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         }
         GATED(loops, reassociate_loop_chains(f));
         reassociate_by_height(f);
-        if (target_has_x86_vector_ops && slp_vectorize(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp");
+        if ((target_has_x86_vector_ops || target_is_a64) && slp_vectorize(m, f))
+            eliminate_dead_code(f), checked_dominance(f, "slp");
         bool floats = has_floats(f);
-        if (target_has_x86_vector_ops && GATED(floats, slp_vectorize_f32x4(m, f)))
+        if ((target_has_x86_vector_ops || target_is_a64) && GATED(floats, slp_vectorize_f32x4(m, f)))
             eliminate_dead_code(f), checked_dominance(f, "slp f32x4");
-        if (target_has_x86_vector_ops && slp_vectorize_int(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp int");
+        if ((target_has_x86_vector_ops || target_is_a64) && slp_vectorize_int(m, f))
+            eliminate_dead_code(f), checked_dominance(f, "slp int");
         if (split_combined_stores(f)) eliminate_dead_code(f);
         if (split_reloaded_copies(f)) eliminate_dead_code(f);
         if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
@@ -488,6 +491,17 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         {
             Vec<u32> uses;
             split_branch_compares(f, uses);
+#ifdef FTL_ARCH_A64
+            if constexpr (target_has_ccmp) {
+                bool ccmp_changed = combine_ccmp_branches(f);
+                ccmp_changed |= fold_range_compares(f);
+                if (ccmp_changed) {
+                    simplify_cfg(f);
+                    eliminate_dead_code(f);
+                    split_branch_compares(f, uses);
+                }
+            }
+#endif
             split_branch_conjunctions(f, uses);
         }
         if (thread_decided_branches(f, true)) simplify_cfg(f);
@@ -512,7 +526,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             merged = true;
         }
         if (merged) eliminate_dead_code(f);
-        if constexpr (target_has_x86_vector_ops) merge_zero_stores(f, isa_of(m.isa, f) & Avx2);
+        if constexpr (target_has_x86_vector_ops || target_is_a64) merge_zero_stores(f, isa_of(m.isa, f) & Avx2);
         merge_duplicate_phis(f);
         bool decided = false;
         for (Block* b : f.blocks)

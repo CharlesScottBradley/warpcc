@@ -88,12 +88,26 @@ bool widen_counted_extensions(Function& f);
 [[nodiscard]] constexpr bool target_vector_op(Op op, Ty vt, Ty lane) {
     if constexpr (target_has_x86_vector_ops) return true;
     if constexpr (target_vector_bits < 128) return false;
+    if constexpr (target_is_a64) {
+        if (vt != Ty::V2F64 && vt != Ty::V128) return false;
+        switch (op) {
+            case Op::VConst: case Op::Load: case Op::Store: case Op::Splat: case Op::Copy: case Op::Bitcast:
+            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv: case Op::FSqrt: case Op::FFma:
+            case Op::FMin: case Op::FMax: case Op::FAbs: case Op::FNeg:
+            case Op::Add: case Op::Sub: case Op::Mul: case Op::And: case Op::Or: case Op::Xor:
+            case Op::Shl: case Op::Shr: case Op::Sar: case Op::Eq: case Op::Sgt: case Op::Ugt:
+            case Op::Select: case Op::VSad: case Op::VPack: case Op::VLane: case Op::VToInt: case Op::VOp:
+                return true;
+            default:
+                return false;
+        }
+    }
     if (op == Op::VConst) return vt == Ty::V2F64 || vt == Ty::V128;
     return (vt == Ty::V2F64 || (vt == Ty::V128 && lane == Ty::F32))
         && (op == Op::Load || op == Op::Store || op == Op::Splat || op == Op::FAdd || op == Op::FSub || op == Op::FMul
             || op == Op::FDiv || op == Op::FSqrt);
 }
-bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false);
+bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false, bool dotprod = false);
 bool vectorize_byte_row(Function& f, Block* b);
 bool align_fill_loops(Function& f);
 bool slp_vectorize(const Module& m, Function& f);
@@ -164,6 +178,10 @@ bool sink_into_arms(Function& f);
 void sink_single_uses(Function& f);
 void split_branch_compares(Function& f, Vec<u32>& uses);
 void split_branch_conjunctions(Function& f, const Vec<u32>& uses);
+#ifdef FTL_ARCH_A64
+bool combine_ccmp_branches(Function& f);
+bool fold_range_compares(Function& f);
+#endif
 void test_remainders_by_mask(Function& f);
 bool remainder_mask_candidate(const Inst* i);
 bool thread_constant_branches(Function& f);

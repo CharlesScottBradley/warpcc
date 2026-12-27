@@ -5,6 +5,7 @@
 #include "ir/cfg.h"
 #include "ir/passes.h"
 #include "ir/util.h"
+#include "ir/a64_vops.h"
 #include "ir/x86_vops.h"
 
 namespace Ftl::IR {
@@ -62,7 +63,7 @@ class Pass {
                 if (accumulators(b)) changed = true;
                 continue;
             }
-            if (n64 >= 4) changed |= block(b, Ty::I64);
+            if (!target_is_a64 && n64 >= 4) changed |= block(b, Ty::I64);
             if (n32 >= 4) changed |= block(b, Ty::I32);
         }
         return changed;
@@ -72,7 +73,8 @@ class Pass {
             usize n64 = 0, n32 = 0;
             for (const Inst* i : b->insts)
                 if (i->op == Op::Store)
-                    n64 += i->mem == Ty::I64 && computed(i->ops[1]), n32 += i->mem == Ty::I32 && computed(i->ops[1]);
+                    n64 += !target_is_a64 && i->mem == Ty::I64 && computed(i->ops[1]),
+                        n32 += i->mem == Ty::I32 && computed(i->ops[1]);
             if (n64 >= 4 || n32 >= 4) return true;
         }
         return false;
@@ -606,15 +608,21 @@ class Pass {
                 }
                 Inst* x = make(Op::VOp, Ty::V128, {s[0], s[1]}, n.anchor);
                 Inst* y = make(Op::VOp, Ty::V128, {s[2], s[3]}, n.anchor);
-                x->imm = y->imm = floats_ ? x86_vop_unpcklps : lane_ == Ty::I32 ? 0x62 : 0x6C;
-                if (lane_ != Ty::I64) {
+                if constexpr (target_is_a64) {
+                    x->imm = y->imm = a64_vop_enc(A64VOp::Zip1, floats_ ? Ty::F32 : lane_);
                     v = make(Op::VOp, Ty::V128, {x, y}, n.anchor);
-                    v->imm = floats_ ? 0x14 : 0x6C;
+                    v->imm = a64_vop_enc(A64VOp::Zip1, Ty::I64);
                 } else {
-                    Inst* x256 = make(Op::VOp, vt_, {x}, n.anchor);
-                    x256->imm = 0x6F | vop_unary | vop_vex | vop_d256;
-                    v = make(Op::VOp, vt_, {x256, y}, n.anchor);
-                    v->imm = x86_vop_inserti128_hi;
+                    x->imm = y->imm = floats_ ? x86_vop_unpcklps : lane_ == Ty::I32 ? 0x62 : 0x6C;
+                    if (lane_ != Ty::I64) {
+                        v = make(Op::VOp, Ty::V128, {x, y}, n.anchor);
+                        v->imm = floats_ ? 0x14 : 0x6C;
+                    } else {
+                        Inst* x256 = make(Op::VOp, vt_, {x}, n.anchor);
+                        x256->imm = 0x6F | vop_unary | vop_vex | vop_d256;
+                        v = make(Op::VOp, vt_, {x256, y}, n.anchor);
+                        v->imm = x86_vop_inserti128_hi;
+                    }
                 }
                 break;
             }
@@ -647,9 +655,14 @@ class Pass {
                 }
                 break;
             case Node::Bin:
-                v = make(n.lane[0]->op == Op::Mul ? Op::VOp : n.lane[0]->op == Op::FRound32 ? n.lane[0]->ops[0]->op : n.lane[0]->op,
-                         vt_, {a, c}, n.anchor, n.blk);
-                if (n.lane[0]->op == Op::Mul) v->imm = x86_vop_pmull(false, false);
+                if constexpr (target_is_a64) {
+                    v = make(n.lane[0]->op == Op::FRound32 ? n.lane[0]->ops[0]->op : n.lane[0]->op, vt_, {a, c},
+                             n.anchor, n.blk);
+                } else {
+                    v = make(n.lane[0]->op == Op::Mul ? Op::VOp : n.lane[0]->op == Op::FRound32 ? n.lane[0]->ops[0]->op : n.lane[0]->op,
+                             vt_, {a, c}, n.anchor, n.blk);
+                    if (n.lane[0]->op == Op::Mul) v->imm = x86_vop_pmull(false, false);
+                }
                 break;
             case Node::Shift: v = make(n.lane[0]->op, vt_, {a, scalar_const(n.imm)}, n.anchor); break;
             case Node::MulLo:
@@ -658,7 +671,9 @@ class Pass {
                 break;
             case Node::Perm:
                 v = make(Op::VOp, vt_, {a}, n.anchor);
-                if (lane_ == Ty::I64)
+                if constexpr (target_is_a64) {
+                    v->imm = a64_vop_enc(A64VOp::Perm32, Ty::I32, u32(n.imm & 0xFF));
+                } else if (lane_ == Ty::I64)
                     v->imm = 0x00 | 2 << vop_map_shift | vop_w | vop_vex | vop_unary | vop_has_imm | n.imm << vop_imm_shift
                         | vop_l256 | vop_d256 | vop_x256;
                 else
@@ -668,7 +683,7 @@ class Pass {
                 i64 r = n.imm, bits = 8 * w_;
                 if (r == 0) {
                     v = a;
-                } else if (lane_ == Ty::I64 && r == 32) {
+                } else if (!target_is_a64 && lane_ == Ty::I64 && r == 32) {
                     v = make(Op::VOp, vt_, {a}, n.anchor);
                     v->imm = 0x70 | vop_unary | vop_has_imm | i64{0xB1} << vop_imm_shift | (ymm() & ~vop_y256);
                 } else if (r % 8 == 0) {
@@ -677,7 +692,8 @@ class Pass {
                         mask[j] = u8((j % 16) / w_ * w_ + ((j % w_ - r / 8 + w_) % w_));
                     Inst* mk = vconst(mask);
                     v = make(Op::VOp, vt_, {a, mk}, n.anchor);
-                    v->imm = 0x00 | 1 << vop_map_shift | ymm();
+                    if constexpr (target_is_a64) v->imm = a64_vop_enc(A64VOp::Tbl1, Ty::I8);
+                    else v->imm = 0x00 | 1 << vop_map_shift | ymm();
                 } else {
                     Inst* hi = make(Op::Shl, vt_, {a, scalar_const(r)}, n.anchor);
                     Inst* lo = make(Op::Shr, vt_, {a, scalar_const(bits - r)}, n.anchor);
@@ -844,13 +860,19 @@ class Pass {
                 IRBuilder mb = IRBuilder(f_).before_terminator(mid);
                 Inst* lane[4];
                 for (int j = 0; j < 4; ++j) {
-                    Inst* x = v;
-                    if (j) {
-                        x = mb.make(Op::VOp, Ty::V128, {v, v});
-                        set_imm(x, x86_vop_shufps(j));
+                    Inst* e;
+                    if constexpr (target_is_a64) {
+                        e = mb.make(Op::VLane, Ty::F32, {v});
+                        set_imm(e, j);
+                    } else {
+                        Inst* x = v;
+                        if (j) {
+                            x = mb.make(Op::VOp, Ty::V128, {v, v});
+                            set_imm(x, x86_vop_shufps(j));
+                        }
+                        e = mb.make(Op::VToInt, Ty::F32, {x});
+                        set_imm(e, i64(VToIntKind::LowF32));
                     }
-                    Inst* e = mb.make(Op::VToInt, Ty::F32, {x});
-                    set_imm(e, i64(VToIntKind::LowF32));
                     lane[j] = mb.make(Op::FExt, Ty::F64, {e});
                 }
                 for (Block* x : f_.blocks) {
@@ -1131,7 +1153,7 @@ bool slp_vectorize_f32x4(const Module& m, Function& f) {
 }
 
 bool slp_vectorize_int(const Module& m, Function& f) {
-    if (!(isa_of(m.isa, f) & Avx2) || !SlpQ::Pass::int_seeds(f)) return false;
+    if (!(target_is_a64 || (isa_of(m.isa, f) & Avx2)) || !SlpQ::Pass::int_seeds(f)) return false;
     compute_dominators(f);
     compute_loop_depth(f);
     return SlpQ::Pass(m, f, false).run();
