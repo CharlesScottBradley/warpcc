@@ -80,6 +80,7 @@ class FuncAlloc {
         enum Kind : u8 {
             Load,
             Def,
+            DefLocal,
             End,
         };
         i32 v;
@@ -1352,9 +1353,34 @@ class FuncAlloc {
                 if (chosen < 0) return false;
                 promoted_ |= RegMask{1} << chosen;
                 occupy(chosen, lo, hi);
-                seg_at_[c.first].push_back(
-                    {c.v, i8(chosen), c.def ? SegEvent::Def : SegEvent::Load}
-                );
+                SegEvent::Kind kind = c.def ? SegEvent::Def : SegEvent::Load;
+#ifdef FTL_ARCH_A64
+                if (c.def) {
+                    const Inst* d = cvals[c.idx];
+                    bool local_only = d && d->block == b && d->op != Op::Phi && d->op != Op::Arg && d->op != Op::CallHi
+                        && (!any_split_ || split_home_[c.v] == no_loc)
+                        && (!any_def_slot_ || usize(c.v) >= def_slot_.size() || def_slot_[c.v] == no_loc)
+                        && usize(c.v) < intervals_.size() && intervals_[c.v].ranges.size() == 1
+                        && intervals_[c.v].ranges[0].from >= lo && intervals_[c.v].ranges[0].to <= hi;
+                    if (local_only) {
+                        auto check_users = [&](auto&& self, const Inst* cur, int depth) -> bool {
+                            if (depth > 8) return false;
+                            for (const Inst* u : uses_[cur->id]) {
+                                if (u->dead) continue;
+                                if (u->op == Op::Phi) return false;
+                                if (t().folded(u->id)) {
+                                    if (!self(self, u, depth + 1)) return false;
+                                } else if (u->block != b || pos_[u->id] < lo || pos_[u->id] > hi) {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        };
+                        if (check_users(check_users, d, 0)) kind = SegEvent::DefLocal;
+                    }
+                }
+#endif
+                seg_at_[c.first].push_back({c.v, i8(chosen), kind});
                 seg_at_[c.last].push_back({c.v, i8(chosen), SegEvent::End});
                 return true;
             };

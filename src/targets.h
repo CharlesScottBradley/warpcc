@@ -94,6 +94,7 @@ inline bool target_host_function(StringView name) {
 inline bool plain_char_signed = arch_info.char_signed;
 inline constexpr LongDouble target_long_double = arch_info.long_double;
 inline constexpr bool target_is_x64 = arch_info.arch == Arch::X64;
+inline constexpr bool target_is_a64 = arch_info.arch == Arch::A64;
 
 template <class T>
 constexpr T per_arch(T x64, T a64, T wasm) {
@@ -117,6 +118,7 @@ inline constexpr bool target_runs_here = target_os_linux;
 #endif
 
 inline constexpr bool target_has_x86_vector_ops = per_arch(true, false, false);
+inline constexpr bool target_has_ccmp = per_arch(false, true, false);
 inline constexpr int target_vector_bits = per_arch(512, 128, 128);
 inline constexpr bool target_has_mulh = per_arch(true, true, false);
 inline constexpr bool target_has_base_index_disp = per_arch(true, false, false);

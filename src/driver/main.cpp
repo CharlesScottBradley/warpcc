@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
 
 #include "backend/backend.h"
 #include "os/dyn_import.h"
@@ -870,6 +873,7 @@ Options parse_args(int argc, char** argv) {
     bool verbose = false;
     bool level_given = false;
     bool ssp_given = false;
+    bool a64_dotprod = Ftl::target_os_macos;
     i64 cxx_year = 0;
     for (int i = 1; i < argc; ++i) {
         String a = argv[i];
@@ -1197,12 +1201,37 @@ Options parse_args(int argc, char** argv) {
             unknown_warnings.push_back("unknown warning option '" + a + "'"
                                     + (s.empty() ? String() : "; did you mean '-W" + s + "'?"));
         } else if (a.starts_with("-W")) continue;
+        else if (Ftl::target_is_a64
+                 && (a == "-mdotprod" || a == "-mno-dotprod" || a.starts_with("-march=") || a.starts_with("-mcpu=")
+                     || a.ends_with("outline-atomics"))) {
+            if (a == "-mdotprod") a64_dotprod = true;
+            else if (a == "-mno-dotprod") a64_dotprod = false;
+            else if (a.starts_with("-march=") || a.starts_with("-mcpu=")) {
+                StringView v = StringView(a).substr(a.find('=') + 1);
+                if (v == "native") {
+#if defined(__linux__) && defined(__aarch64__)
+                    a64_dotprod = (getauxval(AT_HWCAP) & (1UL << 20)) != 0;
+#else
+                    a64_dotprod = Ftl::target_os_macos;
+#endif
+                } else if (v.contains("+nodotprod")) {
+                    a64_dotprod = false;
+                } else if (v.contains("+dotprod") || v.starts_with("armv8.4") || v.starts_with("armv8.5")
+                           || v.starts_with("armv8.6") || v.starts_with("armv8.7") || v.starts_with("armv8.8")
+                           || v.starts_with("armv8.9") || v.starts_with("armv9") || v.starts_with("apple-m")
+                           || v.starts_with("neoverse") || v.starts_with("cortex-x") || v.starts_with("cortex-a7")
+                           || v.starts_with("grace")) {
+                    a64_dotprod = true;
+                } else if (v.starts_with("armv8-a") || v.starts_with("armv8.0") || v.starts_with("armv8.1")
+                           || v.starts_with("armv8.2") || v.starts_with("armv8.3")) {
+                    a64_dotprod = false;
+                }
+            }
+            continue;
+        }
         else if (isa.apply(a)) continue;
         else if (Ftl::target_is_x64 && a.starts_with("-march="))
             option_error("'%s': unknown CPU (for example haswell, x86-64-v3, znver4, native)", a.c_str());
-        else if (Ftl::arch_info.arch == Ftl::Arch::A64
-                 && (a.starts_with("-march=") || a.starts_with("-mcpu=") || a.ends_with("outline-atomics")))
-            continue;
         else if (a.starts_with("-mprefer-vector-width="))
             o.zmm = a == "-mprefer-vector-width=512";
         else if (a.starts_with("-std=") && std_version(a.substr(5)) < 0)
@@ -1341,6 +1370,9 @@ Options parse_args(int argc, char** argv) {
     if constexpr (Ftl::target_is_x64) {
         o.isa = isa.bits();
         o.predefs += isa.extra_predefs();
+    } else if constexpr (Ftl::target_is_a64) {
+        o.isa = a64_dotprod ? A64DotProd : 0;
+        if (a64_dotprod) o.predefs += "#define __ARM_FEATURE_DOTPROD 1\n";
     }
     if (!level_given && !o.link.debug) {
         bool sources = false, compiled = false;

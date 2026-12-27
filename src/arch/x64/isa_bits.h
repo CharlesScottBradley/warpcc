@@ -17,7 +17,7 @@ enum IsaBit : u64 {
     Vpclmulqdq = 1ull << 32, Gfni       = 1ull << 33, Vaes     = 1ull << 34, AvxVnni   = 1ull << 35,
     Rdpid      = 1ull << 36, Pku        = 1ull << 37, Movdiri  = 1ull << 38, Movdir64b = 1ull << 39,
     Serialize  = 1ull << 40, Waitpkg    = 1ull << 41, Avx512   = 1ull << 42, Avx512Icl = 1ull << 43,
-    Avx512Vnni = 1ull << 44, Avx512Bf16 = 1ull << 45
+    Avx512Vnni = 1ull << 44, Avx512Bf16 = 1ull << 45, A64DotProd = 1ull << 46
 };
 
 }

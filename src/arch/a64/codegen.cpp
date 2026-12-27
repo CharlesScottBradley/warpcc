@@ -5,6 +5,7 @@
 
 #include "arch/a64/a64_asm.h"
 #include "backend/funcalloc.h"
+#include "ir/a64_vops.h"
 #include "ir/cfg.h"
 #include "ir/passes.h"
 #include "ir/util.h"
@@ -184,6 +185,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void def_hints(Inst* i, LiveInterval& iv, Block*, usize) {
         if ((i->op == Op::Copy || i->op == Op::Trunc || i->op == Op::ZExt) && !folded(i->ops[0]->id))
             iv.add_hint(i->ops[0]->id);
+        if (is_vec_ty(i->ty)) {
+            if (i->op == Op::FFma && i->ops.size() == 3 && !folded(i->ops[2]->id))
+                iv.add_hint(i->ops[2]->id);
+            else if (i->op == Op::Select && i->ops.size() == 3 && !folded(i->ops[0]->id))
+                iv.add_hint(i->ops[0]->id);
+            else if (i->op == Op::VOp && !i->ops.empty() && !folded(i->ops[0]->id)) {
+                A64VOp vk = a64_vop_kind(i->imm);
+                if (vk == A64VOp::Smlal || vk == A64VOp::Umlal || vk == A64VOp::Smlal2 || vk == A64VOp::Umlal2
+                    || vk == A64VOp::Sdot || vk == A64VOp::Udot || vk == A64VOp::BitSelect || vk == A64VOp::Xtn2
+                    || vk == A64VOp::InsLane)
+                    iv.add_hint(i->ops[0]->id);
+            }
+        }
         if (calls(i) && i->op != Op::MemCopy) iv.fixed_hint = i8(is_fp(i->ty) ? V : 0);
         if (i->op == Op::CallHi) iv.fixed_hint = i8(result_reg(i->ops[0], i));
     }
@@ -566,15 +580,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Sar:
             case Op::Rotl: return u->ops[1] == c && u->ops[0] != c;
             case Op::Store: return u->ops[1] == c && v == 0;
-            case Op::Select: return u->ops[0] != c && v == 0;
+            case Op::Select: return !is_vec_ty(u->ty) && u->ops[0] != c && v == 0;
+            case Op::Splat: return v == 0 || (u->imm == 0 && v == -1);
             default:
-                return is_int_compare(u->op) && v != INT64_MIN && (add_imm_ok(v) || add_imm_ok(-v))
+                return !is_vec_ty(u->ty) && is_int_compare(u->op) && v != INT64_MIN && (add_imm_ok(v) || add_imm_ok(-v))
                     && u->ops[0] != u->ops[1];
         }
     }
     bool tls_global(const Inst* g) const { return g->op == Op::GlobalAddr && g->imm >= 0 && mod_.globals[g->imm].tls; }
     static bool cond_reader(const Inst* u, const Inst* i) {
-        return u->op == Op::CondBr || (u->op == Op::Select && u->ops[0] == i && u->ops[1] != i && u->ops[2] != i);
+        return !is_vec_ty(i->ty)
+            && (u->op == Op::CondBr
+                || (u->op == Op::Select && !is_vec_ty(u->ty) && u->ops[0] == i && u->ops[1] != i && u->ops[2] != i));
     }
     static bool mem_user(const Inst* u, const Inst* a) {
         return (u->op == Op::Load || (u->op == Op::Store && u->ops[1] != a)) && u->ops[0] == a;
@@ -829,7 +846,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         // Fold remaining compares (and ZExt(compare)) into Add -> csinc when outside carry spans.
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
-                if (i->dead || skip_[i->id] != Fold::None || !is_compare(i->op)) continue;
+                if (i->dead || skip_[i->id] != Fold::None || !is_compare(i->op) || is_vec_ty(i->ty)) continue;
                 auto users = uses_[i->id];
                 if (users.size() != 1) continue;
                 Inst* u = users[0];
@@ -840,7 +857,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     u = uses_[z->id][0];
                 }
                 Inst* y = z ? z : i;
-                if (u->block == b && u->op == Op::Add && u->ops[0] != u->ops[1]
+                if (u->block == b && u->op == Op::Add && !is_vec_ty(u->ty) && u->ops[0] != u->ops[1]
                     && !carry_set_[u->id] && !carry_use_[u->id] && !sign_shift_[u->id] && !in_carry_span[u->id]
                     && skip_[u->ops[u->ops[0] == y]->id] != Fold::Fused
                     && skip_[u->ops[u->ops[0] == y]->id] != Fold::Carry) {
@@ -1359,13 +1376,24 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static Pair<Inst*, Inst*> links(const Inst* a) {
         Inst* l = a->ops[0];
         Inst* r = a->ops[1];
-        if (!is_int_compare(r->op) && is_int_compare(l->op)) swap(l, r);
+        if (!is_int_compare(r->op) && is_int_compare(l->op)) {
+            swap(l, r);
+        } else if (is_int_compare(l->op) && is_int_compare(r->op)) {
+            auto ccmp_imm_ok = [](const Inst* c) {
+                const Inst* k = c->ops[1]->is_const() ? c->ops[1] : c->ops[0]->is_const() ? c->ops[0] : nullptr;
+                if (!k) return true;
+                i64 v = sf_of(c->ops[0]->ty) ? k->imm : i64(i32(k->imm));
+                return v > -32 && v < 32;
+            };
+            if (!ccmp_imm_ok(r) && ccmp_imm_ok(l)) swap(l, r);
+        }
         return {l, r};
     }
     bool chain(const Inst* a, int depth = 0) const {
         if ((a->op != Op::And && a->op != Op::Or) || a->ty != Ty::I32 || a->ops[0] == a->ops[1] || depth > 16) return false;
         auto [l, r] = links(a);
-        return alone(a, l) && alone(a, r) && is_int_compare(r->op) && (is_compare(l->op) || chain(l, depth + 1));
+        return alone(a, l) && alone(a, r) && is_int_compare(r->op) && !is_vec_ty(r->ops[0]->ty)
+            && ((is_compare(l->op) && !is_vec_ty(l->ops[0]->ty)) || chain(l, depth + 1));
     }
     void mark_chain(Inst* a) {
         auto [l, r] = links(a);
@@ -1743,10 +1771,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         auto width = [&](const Inst* a, const Inst* v) -> i64 {
             Ty mem = a->mem == Ty::None ? v->ty : a->mem;
             if (mem != v->ty || (load && !live(a))) return 0;
+            if (mem == Ty::V128 || mem == Ty::V2F64) return 16;
             return mem == Ty::I64 || mem == Ty::F64 ? 8 : mem == Ty::I32 || mem == Ty::F32 ? 4 : 0;
         };
         i64 w = width(i, vi);
-        if (!w || width(j, vj) != w || is_fp(vi->ty) != is_fp(vj->ty)) return false;
+        if (!w || width(j, vj) != w || in_v(vi->ty) != in_v(vj->ty)) return false;
         auto [bi, oi] = base_off(i->ops[0]);
         auto [bj, oj] = base_off(j->ops[0]);
         if (!bi || bi != bj || (oj != oi + w && oj != oi - w) || bj == i) return false;
@@ -1761,12 +1790,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
         else return false;
         if (off % w || off < -64 * w || off > 62 * w || (load && (ri == i32(base) || rj == i32(base))))
             return false;
-        bool fp = is_fp(vi->ty);
+        bool fp = in_v(vi->ty);
         auto reg = [&](i32 r, bool zero) { return zero ? ZR : u32(r >= V ? r - V : r); };
         u32 first = reg(ri, zi), second = reg(rj, zj);
         if (down) swap(first, second);
-        a_.ins(w == 8 ? ldstp(load, fp, 2, first, second, base, i32(off))
-                      : ldstp_w(load, fp, first, second, base, i32(off)));
+        a_.ins(w == 16 ? ldstp_q(load, 2, first, second, base, i32(off))
+               : w == 8 ? ldstp(load, fp, 2, first, second, base, i32(off))
+                        : ldstp_w(load, fp, first, second, base, i32(off)));
         paired_ = j;
         return true;
     }
@@ -1774,10 +1804,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Ty mem = i->mem == Ty::None ? i->ty : i->mem;
         Addr m = address(i->ops[0]);
         if (is_fp(mem)) {
-            if (is_fp(i->ty)) {
+            if (in_v(i->ty)) {
                 u32 d = D(i, FS0);
                 access(log2_size(mem), 1, true, d, m);
-                if (i->ty != mem) a_.ins(mem == Ty::F32 ? fcvt_d_s(d, d) : fcvt_s_d(d, d));
+                if (is_fp(i->ty) && i->ty != mem) a_.ins(mem == Ty::F32 ? fcvt_d_s(d, d) : fcvt_s_d(d, d));
                 return done(i, d);
             }
             u32 d = D(i, S0);
@@ -1801,7 +1831,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         Ty mem = i->mem == Ty::None ? v->ty : i->mem;
         if (is_vec_ty(v->ty)) {
             u32 r = F(v, FS0);
-            return access(4, 0, true, r, address(i->ops[0]));
+            return access(log2_size(mem), 0, true, r, address(i->ops[0]));
         }
         if (is_fp(mem) && v->op == Op::FConst && (skip_[v->id] == Fold::Remat || v->ty != mem)) {
             u64 bits = fp_bits(v->fimm, mem == Ty::F32);
@@ -2205,35 +2235,456 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     return a_.ins(prfm((i->imm & 4) << 2 | level[i->imm & 3], Rn(i->ops[0], S0)));
                 }
                 break;
+            case Op::VToInt:
+                if (live(i)) vtoint(i);
+                return;
+            case Op::VLane:
+                if (live(i)) vlane(i);
+                return;
             default:
                 if (live(i) || carry_set_[i->id]) unary(i);
                 return;
         }
         fatal("internal: a64: cannot generate code for '{}' (in {})", op_name(i->op), codegen_fn);
     }
+    static u32 lane_sz(Ty t) {
+        switch (t) {
+            case Ty::I8: return 0;
+            case Ty::I16: return 1;
+            case Ty::I32: case Ty::F32: return 2;
+            case Ty::I64: case Ty::F64: case Ty::V2F64: return 3;
+            default: return 2;
+        }
+    }
+    template <class Emit>
+    void emit_rmw3(Inst* i, Inst* acc_inst, Inst* a_inst, Inst* b_inst, Emit&& emit_op) {
+        u32 va = F(a_inst, FS0), vb = F(b_inst, FS1), vc = F(acc_inst, FS2);
+        i32 dl = loc_[i->id];
+        u32 d = dl >= V ? u32(dl - V) : FS2;
+        if (d == vc) {
+            emit_op(d, va, vb);
+            return done(i, d);
+        }
+        if (d != va && d != vb && dl >= V) {
+            a_.ins(vmov(d, vc));
+            emit_op(d, va, vb);
+            return done(i, d);
+        }
+        if (vc != FS2) a_.ins(vmov(FS2, vc));
+        emit_op(FS2, va, vb);
+        if (dl >= V) a_.ins(vmov(d, FS2));
+        else done(i, FS2);
+    }
+    void vtoint(Inst* i) {
+        u32 v = F(i->ops[0], FS0);
+        i64 raw = i->imm;
+        VToIntKind k = static_cast<VToIntKind>(raw & 15);
+        if (k == VToIntKind::LowF32 || k == VToIntKind::LowF64) {
+            u32 d = D(i, FS0);
+            if (d != v) a_.ins(fp_unary(FpUnary::Mov, k == VToIntKind::LowF64 ? 1 : 0, d, v));
+            return done(i, d);
+        }
+        u32 d = D(i, S0);
+        switch (k) {
+            case VToIntKind::Low32:
+                a_.ins(fmov_to_gpr(0, d, v));
+                break;
+            case VToIntKind::Low64:
+                a_.ins(fmov_to_gpr(1, d, v));
+                break;
+            case VToIntKind::Extract: {
+                u32 lane = u32((raw >> 8) & 0xFF);
+                u32 bytes = u32((raw >> 16) & 0xFF);
+                u32 sz = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : 3;
+                a_.ins(vumov(sz, d, v, lane));
+                break;
+            }
+            case VToIntKind::MoveMaskB: {
+                a_.ins(vsshr_imm(0, FS1, v, 7));
+                a_.mov_imm(1, S1, 0x8040201008040201ULL);
+                a_.ins(vdup_gpr(3, FS2, S1));
+                a_.ins(vand(FS1, FS1, FS2));
+                a_.ins(vaddp(0, FS1, FS1, FS1));
+                a_.ins(vaddp(0, FS1, FS1, FS1));
+                a_.ins(vaddp(0, FS1, FS1, FS1));
+                a_.ins(vumov(1, d, FS1, 0));
+                break;
+            }
+            case VToIntKind::MoveMaskPs: {
+                a_.ins(vsshr_imm(2, FS1, v, 31));
+                a_.mov_imm(1, S1, 0x0000000200000001ULL);
+                a_.mov_imm(1, S2, 0x0000000800000004ULL);
+                a_.ins(fmov_from_gpr(1, FS2, S1));
+                a_.ins(vins_d1(FS2, S2));
+                a_.ins(vand(FS1, FS1, FS2));
+                a_.ins(vaddv(2, FS1, FS1));
+                a_.ins(fmov_to_gpr(0, d, FS1));
+                break;
+            }
+            case VToIntKind::MoveMaskPd: {
+                a_.ins(vsshr_imm(3, FS1, v, 63));
+                a_.ins(fmov_to_gpr(1, S1, FS1));
+                a_.ins(vumov(3, S2, FS1, 1));
+                a_.ins(logic_imm(Logic::And, 0, S1, S1, u32(bitmask_imm(1, 0))));
+                a_.ins(logic_imm(Logic::And, 0, S2, S2, u32(bitmask_imm(2, 0))));
+                a_.ins(logic_reg(Logic::Orr, 0, d, S1, S2));
+                break;
+            }
+            default:
+                fatal("internal: a64: unsupported VToInt kind {} in {}", int(k), codegen_fn);
+        }
+        done(i, d);
+    }
+    void vlane(Inst* i) {
+        u32 v = F(i->ops[0], FS0);
+        u32 idx = u32(i->imm);
+        if (is_fp(i->ty)) {
+            u32 d = D(i, FS0);
+            u32 dbl = i->ty == Ty::F64 ? 1 : 0;
+            if (idx == 0) {
+                if (d != v) a_.ins(fp_unary(FpUnary::Mov, dbl, d, v));
+            } else {
+                a_.ins(vdup_lane(dbl ? 3 : 2, d, v, idx));
+            }
+            return done(i, d);
+        }
+        u32 d = D(i, S0);
+        a_.ins(vumov(lane_sz(i->ty), d, v, idx));
+        done(i, d);
+    }
+    void vector_vop(Inst* i) {
+        A64VOp vk = a64_vop_kind(i->imm);
+        Ty lane = a64_vop_lane(i->imm);
+        u32 imm = a64_vop_imm(i->imm);
+        u32 sz = lane_sz(lane);
+        u32 dbl = (lane == Ty::F64 || i->ty == Ty::V2F64) ? 1 : 0;
+        switch (vk) {
+            case A64VOp::Smlal: case A64VOp::Umlal: case A64VOp::Smlal2: case A64VOp::Umlal2: {
+                bool hi = vk == A64VOp::Smlal2 || vk == A64VOp::Umlal2;
+                bool uns = vk == A64VOp::Umlal || vk == A64VOp::Umlal2;
+                return emit_rmw3(i, i->ops[0], i->ops[1], i->ops[2], [&](u32 dst, u32 va, u32 vb) {
+                    a_.ins(uns ? vumlal(sz, hi, dst, va, vb) : vsmlal(sz, hi, dst, va, vb));
+                });
+            }
+            case A64VOp::Sdot: case A64VOp::Udot: {
+                bool uns = vk == A64VOp::Udot;
+                return emit_rmw3(i, i->ops[0], i->ops[1], i->ops[2], [&](u32 dst, u32 va, u32 vb) {
+                    a_.ins(uns ? vudot(dst, va, vb) : vsdot(dst, va, vb));
+                });
+            }
+            case A64VOp::BitSelect:
+                return emit_rmw3(i, i->ops[0], i->ops[1], i->ops[2], [&](u32 dst, u32 vt, u32 vf) {
+                    a_.ins(vbsl(dst, vt, vf));
+                });
+            case A64VOp::Xtn2: {
+                u32 dst_lo = F(i->ops[0], FS0), src_w = F(i->ops[1], FS1);
+                i32 dl = loc_[i->id];
+                u32 d = dl >= V ? u32(dl - V) : FS2;
+                if (d == dst_lo) {
+                    a_.ins(vxtn(sz, true, d, src_w));
+                    return done(i, d);
+                }
+                if (d != src_w && dl >= V) {
+                    a_.ins(vmov(d, dst_lo));
+                    a_.ins(vxtn(sz, true, d, src_w));
+                    return done(i, d);
+                }
+                a_.ins(vmov(FS2, dst_lo));
+                a_.ins(vxtn(sz, true, FS2, src_w));
+                if (dl >= V) a_.ins(vmov(d, FS2));
+                else done(i, FS2);
+                return;
+            }
+            case A64VOp::InsLane: {
+                u32 dst_idx = imm & 0xFF, src_idx = (imm >> 8) & 0xFF;
+                u32 va = F(i->ops[0], FS0), vb = F(i->ops[1], FS1);
+                i32 dl = loc_[i->id];
+                u32 d = dl >= V ? u32(dl - V) : FS2;
+                if (d == va) {
+                    a_.ins(vins_lane(sz, d, dst_idx, vb, src_idx));
+                    return done(i, d);
+                }
+                if (d != vb && dl >= V) {
+                    a_.ins(vmov(d, va));
+                    a_.ins(vins_lane(sz, d, dst_idx, vb, src_idx));
+                    return done(i, d);
+                }
+                a_.ins(vmov(FS2, va));
+                a_.ins(vins_lane(sz, FS2, dst_idx, vb, src_idx));
+                if (dl >= V) a_.ins(vmov(d, FS2));
+                else done(i, FS2);
+                return;
+            }
+            default: break;
+        }
+        u32 d = D(i, FS0);
+        u32 a = F(i->ops[0], FS0);
+        u32 b = i->ops.size() > 1 ? F(i->ops[1], FS1) : 0;
+        switch (vk) {
+            case A64VOp::FCmEq: a_.ins(vfcmeq(dbl, d, a, b)); break;
+            case A64VOp::FCmGt: a_.ins(vfcmgt(dbl, d, a, b)); break;
+            case A64VOp::FCmGe: a_.ins(vfcmge(dbl, d, a, b)); break;
+            case A64VOp::FcvtZS:
+                if (lane == Ty::F64) {
+                    a_.ins(vfcvtzs(1, FS2, a));
+                    a_.ins(vxtn(2, false, d, FS2));
+                } else {
+                    a_.ins(vfcvtzs(0, d, a));
+                }
+                break;
+            case A64VOp::ScvtF:
+                if (lane == Ty::F64) {
+                    a_.ins(vsxtl(2, false, FS2, a));
+                    a_.ins(vscvtf(1, d, FS2));
+                } else {
+                    a_.ins(vscvtf(0, d, a));
+                }
+                break;
+            case A64VOp::FcvtL: a_.ins(vfcvtl(imm != 0, d, a)); break;
+            case A64VOp::FcvtN: a_.ins(vfcvtn(imm != 0, d, a)); break;
+            case A64VOp::Sxtl: a_.ins(vsxtl(sz, false, d, a)); break;
+            case A64VOp::Uxtl: a_.ins(vuxtl(sz, false, d, a)); break;
+            case A64VOp::Sxtl2: a_.ins(vsxtl(sz, true, d, a)); break;
+            case A64VOp::Uxtl2: a_.ins(vuxtl(sz, true, d, a)); break;
+            case A64VOp::Saddw: a_.ins(vsaddw(sz, false, d, a, b)); break;
+            case A64VOp::Uaddw: a_.ins(vuaddw(sz, false, d, a, b)); break;
+            case A64VOp::Saddw2: a_.ins(vsaddw(sz, true, d, a, b)); break;
+            case A64VOp::Uaddw2: a_.ins(vuaddw(sz, true, d, a, b)); break;
+            case A64VOp::Xtn: a_.ins(vxtn(sz, false, d, a)); break;
+            case A64VOp::Shrn: a_.ins(vshrn(sz, false, d, a, imm)); break;
+            case A64VOp::Smull: a_.ins(vsmull(sz, false, d, a, b)); break;
+            case A64VOp::Umull: a_.ins(vumull(sz, false, d, a, b)); break;
+            case A64VOp::Smull2: a_.ins(vsmull(sz, true, d, a, b)); break;
+            case A64VOp::Umull2: a_.ins(vumull(sz, true, d, a, b)); break;
+            case A64VOp::SMin: a_.ins(vsmin(sz, d, a, b)); break;
+            case A64VOp::SMax: a_.ins(vsmax(sz, d, a, b)); break;
+            case A64VOp::UMin: a_.ins(vumin(sz, d, a, b)); break;
+            case A64VOp::UMax: a_.ins(vumax(sz, d, a, b)); break;
+            case A64VOp::Abs: a_.ins(vabs(sz, d, a)); break;
+            case A64VOp::SqAdd: a_.ins(vsqadd(sz, d, a, b)); break;
+            case A64VOp::UqAdd: a_.ins(vuqadd(sz, d, a, b)); break;
+            case A64VOp::SqSub: a_.ins(vsqsub(sz, d, a, b)); break;
+            case A64VOp::UqSub: a_.ins(vuqsub(sz, d, a, b)); break;
+            case A64VOp::UhAdd: a_.ins(vuhadd(sz, d, a, b)); break;
+            case A64VOp::UrhAdd: a_.ins(vurhadd(sz, d, a, b)); break;
+            case A64VOp::SMulHi16:
+            case A64VOp::UMulHi16: {
+                bool uns = vk == A64VOp::UMulHi16;
+                a_.ins(uns ? vumull(1, false, FS2, a, b) : vsmull(1, false, FS2, a, b));
+                a_.ins(vshrn(1, false, FS2, FS2, 16));
+                u32 t = d != a && d != b ? d : FS1;
+                a_.ins(uns ? vumull(1, true, t, a, b) : vsmull(1, true, t, a, b));
+                a_.ins(vshrn(1, true, FS2, t, 16));
+                if (d != FS2) a_.ins(vmov(d, FS2));
+                break;
+            }
+            case A64VOp::AddV: a_.ins(vaddv(sz, d, a)); break;
+            case A64VOp::AddP: a_.ins(lane == Ty::F64 ? vfaddp_d(d, a) : vaddp_d(d, a)); break;
+            case A64VOp::FAddP: a_.ins(vfaddp(dbl, d, a, b)); break;
+            case A64VOp::SAddLV: a_.ins(vsaddlv(sz, d, a)); break;
+            case A64VOp::UAddLV: a_.ins(vuaddlv(sz, d, a)); break;
+            case A64VOp::SMaxV: a_.ins(vsmaxv(sz, d, a)); break;
+            case A64VOp::SMinV: a_.ins(vsminv(sz, d, a)); break;
+            case A64VOp::UMaxV: a_.ins(vumaxv(sz, d, a)); break;
+            case A64VOp::UMinV: a_.ins(vuminv(sz, d, a)); break;
+            case A64VOp::Rev16: a_.ins(vrev16(d, a)); break;
+            case A64VOp::Rev32: a_.ins(vrev32(sz, d, a)); break;
+            case A64VOp::Rev64: a_.ins(vrev64(sz, d, a)); break;
+            case A64VOp::Ext: a_.ins(vext(d, a, b, imm)); break;
+            case A64VOp::Zip1: a_.ins(vzip1(sz, d, a, b)); break;
+            case A64VOp::Zip2: a_.ins(vzip2(sz, d, a, b)); break;
+            case A64VOp::Uzp1: a_.ins(vuzp1(sz, d, a, b)); break;
+            case A64VOp::Uzp2: a_.ins(vuzp2(sz, d, a, b)); break;
+            case A64VOp::Trn1: a_.ins(vtrn1(sz, d, a, b)); break;
+            case A64VOp::Trn2: a_.ins(vtrn2(sz, d, a, b)); break;
+            case A64VOp::Tbl1: a_.ins(vtbl1(d, a, b)); break;
+            case A64VOp::DupLane: a_.ins(vdup_lane(sz, d, a, imm)); break;
+            case A64VOp::SShl: a_.ins(vsshl(sz, d, a, b)); break;
+            case A64VOp::UShl: a_.ins(vushl(sz, d, a, b)); break;
+            case A64VOp::ShrVar:
+                a_.ins(vneg(sz, FS2, b));
+                a_.ins(vushl(sz, d, a, FS2));
+                break;
+            case A64VOp::SarVar:
+                a_.ins(vneg(sz, FS2, b));
+                a_.ins(vsshl(sz, d, a, FS2));
+                break;
+            case A64VOp::MoveMaskShrn:
+                a_.ins(vshrn(0, false, d, a, 4));
+                break;
+            case A64VOp::Perm32: {
+                u32 m = imm & 0xFF;
+                u32 l0 = m & 3, l1 = (m >> 2) & 3, l2 = (m >> 4) & 3, l3 = (m >> 6) & 3;
+                if (m == 0x4E) {
+                    a_.ins(vext(d, a, a, 8));
+                } else if (m == 0xB1) {
+                    a_.ins(vrev64(2, d, a));
+                } else if (m == 0x1B) {
+                    a_.ins(vrev64(2, FS2, a));
+                    a_.ins(vext(d, FS2, FS2, 8));
+                } else if (l0 == l1 && l0 == l2 && l0 == l3) {
+                    a_.ins(vdup_lane(2, d, a, l0));
+                } else {
+                    u8 idx[16];
+                    u32 ls[4] = {l0, l1, l2, l3};
+                    for (int k = 0; k < 4; ++k)
+                        for (int j = 0; j < 4; ++j) idx[4 * k + j] = u8(4 * ls[k] + j);
+                    u64 h[2];
+                    std::memcpy(h, idx, 16);
+                    a_.mov_imm(1, S0, h[0]);
+                    a_.mov_imm(1, S1, h[1]);
+                    a_.ins(fmov_from_gpr(1, FS2, S0));
+                    a_.ins(vins_d1(FS2, S1));
+                    a_.ins(vtbl1(d, a, FS2));
+                }
+                break;
+            }
+            default:
+                fatal("internal: a64: unknown A64VOp {} in {}", u32(vk), codegen_fn);
+        }
+        done(i, d);
+    }
     void vector(Inst* i) {
+        if (i->op == Op::VOp) return vector_vop(i);
         static constexpr VOp3 ops[] = {VOp3::FAdd, VOp3::FSub, VOp3::FMul, VOp3::FDiv};
         bool f32 = i->ty == Ty::V128 && i->mem == Ty::F32, lanes = f32 || i->ty == Ty::V2F64;
-        u32 d = D(i, FS0), dbl = !f32;
+        u32 dbl = !f32;
         Inst* x = i->ops.empty() ? nullptr : i->ops[0];
-        if (i->op == Op::Splat && x->is_const(0)) {
-            a_.ins(vmovi_zero(d));
-        } else if (i->op == Op::VConst && ty_size(i->ty) == 16) {
-            u64 half[2];
-            std::memcpy(half, vconst_bytes(mod_, f_, i), 16);
-            a_.mov_imm(1, S0, half[0]);
-            a_.mov_imm(1, S1, half[1]);
-            a_.ins(fmov_from_gpr(1, d, S0));
-            a_.ins(vins_d1(d, S1));
-        } else if (i->op == Op::Splat && lanes && i->imm == 0 && x->ty == (f32 ? Ty::F32 : Ty::F64)) {
-            a_.ins(vdup_lane0(dbl, d, F(x, FS1)));
+        if (i->op == Op::FFma && lanes) {
+            return emit_rmw3(i, i->ops[2], i->ops[0], i->ops[1], [&](u32 dst, u32 va, u32 vb) {
+                a_.ins(vfmla(dbl, dst, va, vb));
+            });
+        }
+        if (i->op == Op::Select) {
+            return emit_rmw3(i, i->ops[0], i->ops[1], i->ops[2], [&](u32 dst, u32 vt, u32 vf) {
+                a_.ins(vbsl(dst, vt, vf));
+            });
+        }
+        u32 d = D(i, FS0);
+        if (i->op == Op::VConst && ty_size(i->ty) == 16) {
+            const u8* b = vconst_bytes(mod_, f_, i);
+            bool same = true;
+            for (int k = 1; k < 16; ++k) same &= b[k] == b[0];
+            if (same) {
+                a_.ins(b[0] == 0 ? vmovi_zero(d) : vmovi_16b(d, b[0]));
+            } else {
+                u64 half[2];
+                std::memcpy(half, b, 16);
+                a_.mov_imm(1, S0, half[0]);
+                if (half[0] == half[1]) {
+                    a_.ins(vdup_gpr(3, d, S0));
+                } else {
+                    a_.mov_imm(1, S1, half[1]);
+                    a_.ins(fmov_from_gpr(1, d, S0));
+                    a_.ins(vins_d1(d, S1));
+                }
+            }
+        } else if (i->op == Op::Splat) {
+            if (x->is_const(0) || (x->op == Op::FConst && std::bit_cast<u64>(x->fimm) == 0)) {
+                a_.ins(vmovi_zero(d));
+            } else if (i->imm == 0 && x->is_const(-1)) {
+                a_.ins(vmovi_16b(d, 0xFF));
+            } else if (i->imm == splat_low_zero || i->imm == splat_low_any) {
+                if (is_fp(x->ty)) {
+                    u32 r = F(x, FS1);
+                    if (i->imm == splat_low_zero || d != r) a_.ins(fp_unary(FpUnary::Mov, x->ty == Ty::F64 ? 1 : 0, d, r));
+                } else {
+                    a_.ins(fmov_from_gpr(x->ty == Ty::I64 ? 1 : 0, d, R(x, S0)));
+                }
+            } else if (is_fp(x->ty)) {
+                a_.ins(vdup_lane0(x->ty == Ty::F64 ? 1 : 0, d, F(x, FS1)));
+            } else {
+                u32 sz = lane_sz(i->mem != Ty::None ? i->mem : x->ty);
+                a_.ins(vdup_gpr(sz, d, R(x, S0)));
+            }
         } else if (i->op == Op::Copy || i->op == Op::Bitcast) {
             if (u32 r = F(x, FS0); r != d) a_.ins(vmov(d, r));
+        } else if (i->op == Op::VPack) {
+            u32 va = F(x, FS0), vb = F(i->ops[1], FS1);
+            a_.ins(vzip1(3, d, va, vb));
         } else if (lanes && i->op >= Op::FAdd && i->op <= Op::FDiv) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             a_.ins(vop3(ops[int(i->op) - int(Op::FAdd)], dbl, d, a, b));
         } else if (lanes && i->op == Op::FSqrt) {
             a_.ins(vfsqrt(dbl, d, F(x, FS0)));
+        } else if (lanes && i->op == Op::FAbs) {
+            a_.ins(vfabs(dbl, d, F(x, FS0)));
+        } else if (lanes && i->op == Op::FNeg) {
+            a_.ins(vfneg(dbl, d, F(x, FS0)));
+        } else if (lanes && (i->op == Op::FMin || i->op == Op::FMax)) {
+            u32 va = F(x, FS0), vb = F(i->ops[1], FS1);
+            // Bit-exact match to scalar fcmp + fcsel (and x86 minpd/maxpd) for NaN and -0.0:
+            // FMin(a, b) = (a < b) ? a : b  (mask = b > a)
+            // FMax(a, b) = (a > b) ? a : b  (mask = a > b)
+            a_.ins(i->op == Op::FMin ? vfcmgt(dbl, FS2, vb, va) : vfcmgt(dbl, FS2, va, vb));
+            a_.ins(vbsl(FS2, va, vb));
+            if (d != FS2) a_.ins(vmov(d, FS2));
+        } else if (i->op == Op::VSad) {
+            u32 va = F(x, FS0), vb = F(i->ops[1], FS1);
+            a_.ins(vuabd(0, FS2, va, vb));
+            a_.ins(vuaddlp(0, FS2, FS2));
+            a_.ins(vuaddlp(1, FS2, FS2));
+            a_.ins(vuaddlp(2, d, FS2));
+        } else if (i->op == Op::Add || i->op == Op::Sub || i->op == Op::Mul
+                   || i->op == Op::And || i->op == Op::Or || i->op == Op::Xor
+                   || i->op == Op::Eq || i->op == Op::Sgt || i->op == Op::Ugt) {
+            u32 sz = lane_sz(i->mem);
+            u32 va = F(x, FS0), vb = F(i->ops[1], FS1);
+            switch (i->op) {
+                case Op::Add: a_.ins(vadd(sz, d, va, vb)); break;
+                case Op::Sub: a_.ins(vsub(sz, d, va, vb)); break;
+                case Op::And: a_.ins(vand(d, va, vb)); break;
+                case Op::Or:  a_.ins(vorr(d, va, vb)); break;
+                case Op::Xor: a_.ins(veor(d, va, vb)); break;
+                case Op::Eq:  a_.ins(vcmeq(sz, d, va, vb)); break;
+                case Op::Sgt: a_.ins(vcmgt(sz, d, va, vb)); break;
+                case Op::Ugt: a_.ins(vcmhi(sz, d, va, vb)); break;
+                case Op::Mul:
+                    if (sz <= 2) {
+                        a_.ins(vmul(sz, d, va, vb));
+                    } else {
+                        // 64x64 -> 64 vector multiply across 2 lanes (safe even when va/vb/d alias or spill)
+                        a_.ins(vrev64(2, FS2, vb));
+                        a_.ins(vmul(2, FS2, FS2, va));
+                        a_.ins(vaddp(2, FS2, FS2, FS2));
+                        a_.ins(vuxtl(2, false, FS2, FS2));
+                        a_.ins(vshl_imm(3, FS2, FS2, 32));
+                        bool same = va == vb;
+                        a_.ins(vuzp1(2, FS0, va, va));
+                        if (!same) a_.ins(vuzp1(2, FS1, vb, vb));
+                        a_.ins(vumlal(2, false, FS2, FS0, same ? FS0 : FS1));
+                        if (d != FS2) a_.ins(vmov(d, FS2));
+                    }
+                    break;
+                default: break;
+            }
+        } else if (i->op == Op::Shl || i->op == Op::Shr || i->op == Op::Sar) {
+            u32 sz = lane_sz(i->mem);
+            u32 va = F(x, FS0);
+            Inst* sc = i->ops[1];
+            if (sc->is_const()) {
+                u32 bits = 8u << sz;
+                u32 amt = u32(sc->imm) & (bits - 1);
+                if (amt == 0) {
+                    if (d != va) a_.ins(vmov(d, va));
+                } else if (i->op == Op::Shl) {
+                    a_.ins(vshl_imm(sz, d, va, amt));
+                } else if (i->op == Op::Shr) {
+                    a_.ins(vushr_imm(sz, d, va, amt));
+                } else {
+                    a_.ins(vsshr_imm(sz, d, va, amt));
+                }
+            } else {
+                u32 rs = R(sc, S0);
+                if (i->op == Op::Shl) {
+                    a_.ins(vdup_gpr(sz, FS1, rs));
+                    a_.ins(vushl(sz, d, va, FS1));
+                } else {
+                    a_.ins(sub_reg(sz == 3 ? 1 : 0, S0, ZR, rs));
+                    a_.ins(vdup_gpr(sz, FS1, S0));
+                    a_.ins(i->op == Op::Sar ? vsshl(sz, d, va, FS1) : vushl(sz, d, va, FS1));
+                }
+            }
         } else {
             fatal("internal: a64: vector operation '{}' in {}: no NEON form (ir/passes.h target_vector_op)",
                   op_name(i->op), codegen_fn);

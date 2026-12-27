@@ -122,6 +122,50 @@ int main(int argc, char** argv) {
     steps.push_back({"diff_opt_a64_perf",
                      cc + " --diff-opt -std=c++23 tests_warpcc/test_a64_perf.cpp < /dev/null"});
 
+    // --- Piece 5: ARM64 NEON Auto-Vectorization, DotProd/Q1.15/smlal, & ccmp Fusion (Fix D) ---
+    std::string os_macro = macos ? "-DFTL_ARCH_A64 -DFTL_OS_MACOS" : "-DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char";
+    steps.push_back({"build_a64_neon_enc",
+                     cc + " -std=c++23 -O3 " + os_macro + " -Isrc tests_warpcc/test_a64_neon_enc.cpp -o tests_warpcc/test_a64_neon_enc"});
+    steps.push_back({"run_a64_neon_enc", "./tests_warpcc/test_a64_neon_enc"});
+
+    std::string dp_flags = macos ? "-O3" : "-O3 -g -march=native";
+    std::string nodp_flags = macos ? "-O3 -mno-dotprod" : "-O3 -g";
+    steps.push_back({"build_a64_neon_dp",
+                     cc + " -std=c++23 " + dp_flags + " tests_warpcc/test_a64_neon.cpp -o tests_warpcc/test_a64_neon"});
+    steps.push_back({"run_a64_neon_dp", "./tests_warpcc/test_a64_neon"});
+    steps.push_back({"build_a64_neon_nodp",
+                     cc + " -std=c++23 " + nodp_flags + " tests_warpcc/test_a64_neon.cpp -o tests_warpcc/test_a64_neon_nodp"});
+    steps.push_back({"run_a64_neon_nodp", "./tests_warpcc/test_a64_neon_nodp"});
+    steps.push_back({"diff_opt_a64_neon_dp",
+                     cc + " --diff-opt -std=c++23 " + (macos ? "" : "-march=native ") + "tests_warpcc/test_a64_neon.cpp < /dev/null"});
+    steps.push_back({"diff_opt_a64_neon_nodp",
+                     cc + " --diff-opt -std=c++23 " + (macos ? "-mno-dotprod " : "") + "tests_warpcc/test_a64_neon.cpp < /dev/null"});
+
+    steps.push_back({"verify_a64_neon_asm",
+                     "python3 -c \"import re, subprocess; d = subprocess.check_output(['"
+                     + std::string(macos ? "otool', '-tv" : "objdump', '-d")
+                     + "', './tests_warpcc/test_a64_neon'], text=True); "
+                     + "need = ['fmla', 'smlal', 'sdot', 'udot', 'cmeq', 'bsl', 'addv', 'addp', 'shrn', 'uabd']; "
+                     + "miss = [m for m in need if not re.search(r'\\t' + m + r'[.\\s]', d)]; "
+                     + "assert not miss, f'missing NEON ops: {miss}'; "
+                     + "dn = subprocess.check_output(['"
+                     + std::string(macos ? "otool', '-tv" : "objdump', '-d")
+                     + "', './tests_warpcc/test_a64_neon_nodp'], text=True); "
+                     + "assert not re.search(r'\\t[su]dot[.\\s]', dn), 'unexpected dotprod in -mno-dotprod binary'; "
+                     + "print('A64_NEON_ASM PASS (all 10 NEON families + v8.1 fallback verified)')\""});
+
+    steps.push_back({"build_a64_ccmp_O3",
+                     cc + " -std=c++23 -O3 " + (macos ? "" : "-g ") + "tests_warpcc/test_a64_ccmp.cpp -o tests_warpcc/test_a64_ccmp"});
+    steps.push_back({"run_a64_ccmp_O3", "./tests_warpcc/test_a64_ccmp"});
+    steps.push_back({"diff_opt_a64_ccmp",
+                     cc + " --diff-opt -std=c++23 tests_warpcc/test_a64_ccmp.cpp < /dev/null"});
+    steps.push_back({"verify_a64_ccmp_asm",
+                     "python3 -c \"import re, subprocess; d = subprocess.check_output(['"
+                     + std::string(macos ? "otool', '-tv" : "objdump', '-d")
+                     + "', './tests_warpcc/test_a64_ccmp'], text=True); "
+                     + "n = len(re.findall(r'\\tccmp\\s', d)); assert n >= 10, f'too few ccmp: {n}'; "
+                     + "print(f'A64_CCMP_ASM PASS (ccmp count={n})')\""});
+
     int passed = 0;
     for (const auto& s : steps) {
         if (run_cmd(s.cmd) != 0) {
