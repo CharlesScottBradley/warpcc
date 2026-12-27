@@ -3424,6 +3424,17 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.reactor = opt.reactor;
     mod.shared = opt.shared;
     if constexpr (Ftl::target_os_linux) {
+        // A library has no environment of its own: use the host's functions, which see its later changes too.
+        if (mod.shared)
+            std::erase_if(mod.funcs, [&](IR::Function* f) {
+                if (!f->is_runtime || f->blocks.empty()
+                    || (f->name != "getenv" && f->name != "setenv" && f->name != "unsetenv" && f->name != "putenv"))
+                    return false;
+                f->blocks.clear();
+                f->undefined = true;
+                mod.host_imports[f] = {String(), f->name};
+                return true;
+            });
         bool dyn_linux = !mod.host_imports.empty();
         for (const IR::Function* f : mod.funcs) {
             if (dyn_linux) break;

@@ -61,7 +61,7 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
                     String sym = it != m.host_imports.end()
                         ? it->second.second
                         : r.func->name.substr(target_host_prefixes[0].prefix.size());
-                    if (!contains(needed_libs, lib)) needed_libs.push_back(lib);
+                    if (!lib.empty() && !contains(needed_libs, lib)) needed_libs.push_back(lib);
                     imports.push_back({std::move(lib), std::move(sym)});
                 }
             }

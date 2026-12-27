@@ -67,6 +67,9 @@ int main(int argc, char** argv) {
                      + "assert l.tls_and_threads_test(11)==1; l.omp_sum_in_so.restype=ctypes.c_int64; "
                      + "assert l.omp_sum_in_so(1000)==500500; print('PYTHON_CTYPES PASS')\""});
 
+    // Environment of the host, and a warning for each function that cannot be exported
+    if (!macos) steps.push_back({"env_and_export_warnings", "python3 tests_warpcc/check_env_exports.py " + cc});
+
     // --- Piece 2: External Shared-Library Linking ---
     steps.push_back({"build_zlib_link",
                      cc + " -std=c++23 -O3 tests_warpcc/test_zlib.cpp -lz -o tests_warpcc/test_zlib"});
