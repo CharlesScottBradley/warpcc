@@ -253,7 +253,8 @@ static constexpr HeaderInt arch_header_ints[] = {{"FE_INVALID", 1}, {"FE_DIVBYZE
     {"SYS_pidfd_open", 434}, {"O_TMPFILE", 020200000}, {"SYS_sched_setaffinity", 203}, {"__NR_sched_setaffinity", 203},
     {"__NR_sched_getaffinity", 204}, {"MINSIGSTKSZ", 2048}, {"SIGSTKSZ", 8192}, {"SYS_getcpu", 309},
     {"__NR_getcpu", 309}, {"SYS_waitid", 247}, {"__NR_waitid", 247}, {"SYS_pidfd_send_signal", 424},
-    {"__NR_pidfd_send_signal", 424}, {"__NR_clone", 56}, {"__NR_futex", 202}};
+    {"__NR_pidfd_send_signal", 424}, {"__NR_clone", 56}, {"__NR_futex", 202},
+    {"SYS_perf_event_open", 298}, {"__NR_perf_event_open", 298}, {"SYS_personality", 135}, {"__NR_personality", 135}};
 #elif defined(FTL_ARCH_A64)
 static constexpr HeaderInt arch_header_ints[] = {{"FE_INVALID", 1}, {"FE_DIVBYZERO", 2}, {"FE_OVERFLOW", 4},
     {"FE_UNDERFLOW", 8}, {"FE_INEXACT", 16}, {"FE_ALL_EXCEPT", 31}, {"FE_TONEAREST", 0}, {"FE_DOWNWARD", 0x800000},
@@ -280,6 +281,7 @@ static constexpr HeaderInt arch_header_ints[] = {{"FE_INVALID", 1}, {"FE_DIVBYZE
     {"SYS_sched_setaffinity", 122}, {"__NR_sched_setaffinity", 122}, {"__NR_sched_getaffinity", 123},
     {"SYS_getcpu", 168}, {"__NR_getcpu", 168}, {"SYS_waitid", 95}, {"__NR_waitid", 95},
     {"SYS_pidfd_send_signal", 424}, {"__NR_pidfd_send_signal", 424}, {"__NR_clone", 220}, {"__NR_futex", 98},
+    {"SYS_perf_event_open", 241}, {"__NR_perf_event_open", 241}, {"SYS_personality", 92}, {"__NR_personality", 92},
 #if defined(FTL_OS_MACOS)
     {"MINSIGSTKSZ", 32768}, {"SIGSTKSZ", 131072}};
 #else
@@ -305,7 +307,7 @@ static bool known_system_header(StringView name) {
         "netinet/tcp.h",
         "mqueue.h", "error.h", "resolv.h", "stdio_ext.h", "syscall.h", "sys/inotify.h", "sys/cdefs.h", "sys/mount.h",
         "sys/shm.h", "sys/ipc.h", "sys/msg.h", "sys/sem.h", "linux/futex.h", "linux/random.h", "linux/sockios.h",
-        "linux/unistd.h", "bits/libc-header-start.h",
+        "linux/unistd.h", "bits/libc-header-start.h", "linux/perf_event.h", "asm/unistd.h", "sys/personality.h",
         "aio.h", "cpio.h", "fmtmsg.h", "monetary.h", "ndbm.h", "tar.h", "ulimit.h", "utmpx.h", "mm_malloc.h",
         "ammintrin.h", "rtmintrin.h", "xsaveintrin.h", "rdseedintrin.h", "prfchwintrin.h", "avxvnniintrin.h",
         "avx512fp16intrin.h", "clflushoptintrin.h", "shadow.h", "crypt.h", "printf.h", "obstack.h", "argp.h",
@@ -525,9 +527,13 @@ const HeaderInt* find_header_int(StringView name) {
         {"IN_ALL_EVENTS", 4095}, {"IN_UNMOUNT", 8192}, {"IN_Q_OVERFLOW", 16384}, {"IN_IGNORED", 32768},
         {"IN_ONLYDIR", 16777216}, {"IN_DONT_FOLLOW", 33554432}, {"IN_MASK_ADD", 536870912}, {"IN_ISDIR", 1073741824},
         {"IN_ONESHOT", 2147483648, 'u'}, {"IN_CLOEXEC", 524288}, {"IN_NONBLOCK", 2048}, {"TIOCGWINSZ", 0x5413},
-        {"TIOCSWINSZ", 0x5414}, {"SIG_BLOCK", 0}, {"SIG_UNBLOCK", 1}, {"SIG_SETMASK", 2}, {"LC_CTYPE", 0},
+        {"TIOCSWINSZ", 0x5414}, {"TIOCSCTTY", 0x540E}, {"SIG_BLOCK", 0}, {"SIG_UNBLOCK", 1}, {"SIG_SETMASK", 2},
+        {"LC_CTYPE", 0},
         {"LC_NUMERIC", 1}, {"LC_TIME", 2}, {"LC_COLLATE", 3}, {"LC_MONETARY", 4}, {"LC_MESSAGES", 5}, {"LC_ALL", 6},
-        {"LC_CTYPE_MASK", 1}, {"LC_NUMERIC_MASK", 2}, {"LC_ALL_MASK", 8127}, {"CODESET", 14}, {"RADIXCHAR", 65536},
+        {"LC_CTYPE_MASK", 1}, {"LC_NUMERIC_MASK", 2}, {"LC_TIME_MASK", 4}, {"LC_COLLATE_MASK", 8},
+        {"LC_MONETARY_MASK", 16}, {"LC_MESSAGES_MASK", 32}, {"LC_PAPER_MASK", 128}, {"LC_NAME_MASK", 256},
+        {"LC_ADDRESS_MASK", 512}, {"LC_TELEPHONE_MASK", 1024}, {"LC_MEASUREMENT_MASK", 2048},
+        {"LC_IDENTIFICATION_MASK", 4096}, {"LC_ALL_MASK", 8127}, {"CODESET", 14}, {"RADIXCHAR", 65536},
         {"THOUSEP", 65537}, {"YESEXPR", 327680}, {"NOEXPR", 327681}, {"ONCE_FLAG_INIT", 0}, {"PTHREAD_ONCE_INIT", 0},
         {"PTHREAD_STACK_MIN", target_pthread_stack_min}, {"PTHREAD_CREATE_JOINABLE", 0},
         {"PTHREAD_CREATE_DETACHED", 1}, {"PTHREAD_MUTEX_NORMAL", 0}, {"PTHREAD_MUTEX_DEFAULT", 0},
@@ -547,6 +553,7 @@ const HeaderInt* find_header_int(StringView name) {
         {"MADV_NORMAL", 0}, {"MADV_RANDOM", 1}, {"MADV_SEQUENTIAL", 2}, {"MADV_WILLNEED", 3}, {"MADV_DONTNEED", 4},
         {"MS_ASYNC", 1}, {"MS_INVALIDATE", 2}, {"MS_SYNC", 4}, {"MADV_FREE", 8}, {"MADV_HUGEPAGE", 14},
         {"MADV_NOHUGEPAGE", 15}, {"FD_SETSIZE", 1024}, {"CPU_SETSIZE", 1024}, {"FUTEX_WAIT", 0}, {"FUTEX_WAKE", 1},
+        {"MADV_DONTFORK", 10}, {"MADV_DOFORK", 11}, {"PROT_GROWSDOWN", 0x01000000}, {"PROT_GROWSUP", 0x02000000},
         {"FUTEX_PRIVATE_FLAG", 128}, {"FUTEX_WAIT_PRIVATE", 128}, {"FUTEX_WAKE_PRIVATE", 129},
         {"FUTEX_WAIT_BITSET", 9}, {"FUTEX_WAKE_BITSET", 10}, {"FUTEX_WAIT_BITSET_PRIVATE", 137},
         {"FUTEX_WAKE_BITSET_PRIVATE", 138}, {"FUTEX_BITSET_MATCH_ANY", 0xffffffffLL, 'u'}, {"PR_SET_PDEATHSIG", 1},
@@ -579,6 +586,7 @@ const HeaderInt* find_header_int(StringView name) {
         {"IFNAMSIZ", 16}, {"IF_NAMESIZE", 16},
         {"AF_UNSPEC", 0}, {"AF_UNIX", 1}, {"AF_LOCAL", 1}, {"AF_INET", 2}, {"AF_INET6", 10}, {"AF_NETLINK", 16},
         {"AF_PACKET", 17}, {"PF_UNSPEC", 0}, {"PF_UNIX", 1}, {"PF_LOCAL", 1}, {"PF_INET", 2}, {"PF_INET6", 10},
+        {"PF_NETLINK", 16}, {"PF_PACKET", 17}, {"SOL_IP", 0}, {"SOL_TCP", 6}, {"SOL_UDP", 17}, {"SOL_IPV6", 41},
         {"SOCK_STREAM", 1}, {"SOCK_DGRAM", 2}, {"SOCK_RAW", 3}, {"SOCK_SEQPACKET", 5}, {"SOCK_NONBLOCK", 2048},
         {"SOCK_CLOEXEC", 524288}, {"SOL_SOCKET", 1}, {"SO_DEBUG", 1}, {"SO_REUSEADDR", 2}, {"SO_TYPE", 3},
         {"SO_ERROR", 4}, {"SO_DONTROUTE", 5}, {"SO_BROADCAST", 6}, {"SO_SNDBUF", 7}, {"SO_RCVBUF", 8},
@@ -654,7 +662,54 @@ const HeaderInt* find_header_int(StringView name) {
         {"_SC_GETPW_R_SIZE_MAX", 70}, {"_SC_SYMLOOP_MAX", 173}, {"RE_DUP_MAX", 0x7fff}, {"WSTOPPED", 2},
         {"WEXITED", 4}, {"WNOWAIT", 0x01000000}, {"CLD_EXITED", 1}, {"CLD_KILLED", 2}, {"CLD_DUMPED", 3},
         {"CLD_TRAPPED", 4}, {"CLD_STOPPED", 5}, {"CLD_CONTINUED", 6}, {"CLONE_VM", 0x100}, {"CLONE_PIDFD", 0x1000},
-        {"CLONE_VFORK", 0x4000}};
+        {"CLONE_VFORK", 0x4000},
+        {"PERF_TYPE_HARDWARE", 0}, {"PERF_TYPE_SOFTWARE", 1}, {"PERF_TYPE_TRACEPOINT", 2}, {"PERF_TYPE_HW_CACHE", 3},
+        {"PERF_TYPE_RAW", 4}, {"PERF_TYPE_BREAKPOINT", 5}, {"PERF_TYPE_MAX", 6}, {"PERF_COUNT_HW_CPU_CYCLES", 0},
+        {"PERF_COUNT_HW_INSTRUCTIONS", 1}, {"PERF_COUNT_HW_CACHE_REFERENCES", 2}, {"PERF_COUNT_HW_CACHE_MISSES", 3},
+        {"PERF_COUNT_HW_BRANCH_INSTRUCTIONS", 4}, {"PERF_COUNT_HW_BRANCH_MISSES", 5}, {"PERF_COUNT_HW_BUS_CYCLES", 6},
+        {"PERF_COUNT_HW_STALLED_CYCLES_FRONTEND", 7}, {"PERF_COUNT_HW_STALLED_CYCLES_BACKEND", 8},
+        {"PERF_COUNT_HW_REF_CPU_CYCLES", 9}, {"PERF_COUNT_HW_MAX", 10}, {"PERF_COUNT_HW_CACHE_L1D", 0},
+        {"PERF_COUNT_HW_CACHE_L1I", 1}, {"PERF_COUNT_HW_CACHE_LL", 2}, {"PERF_COUNT_HW_CACHE_DTLB", 3},
+        {"PERF_COUNT_HW_CACHE_ITLB", 4}, {"PERF_COUNT_HW_CACHE_BPU", 5}, {"PERF_COUNT_HW_CACHE_NODE", 6},
+        {"PERF_COUNT_HW_CACHE_MAX", 7}, {"PERF_COUNT_HW_CACHE_OP_READ", 0}, {"PERF_COUNT_HW_CACHE_OP_WRITE", 1},
+        {"PERF_COUNT_HW_CACHE_OP_PREFETCH", 2}, {"PERF_COUNT_HW_CACHE_OP_MAX", 3},
+        {"PERF_COUNT_HW_CACHE_RESULT_ACCESS", 0}, {"PERF_COUNT_HW_CACHE_RESULT_MISS", 1},
+        {"PERF_COUNT_HW_CACHE_RESULT_MAX", 2}, {"PERF_COUNT_SW_CPU_CLOCK", 0}, {"PERF_COUNT_SW_TASK_CLOCK", 1},
+        {"PERF_COUNT_SW_PAGE_FAULTS", 2}, {"PERF_COUNT_SW_CONTEXT_SWITCHES", 3}, {"PERF_COUNT_SW_CPU_MIGRATIONS", 4},
+        {"PERF_COUNT_SW_PAGE_FAULTS_MIN", 5}, {"PERF_COUNT_SW_PAGE_FAULTS_MAJ", 6},
+        {"PERF_COUNT_SW_ALIGNMENT_FAULTS", 7}, {"PERF_COUNT_SW_EMULATION_FAULTS", 8}, {"PERF_COUNT_SW_DUMMY", 9},
+        {"PERF_COUNT_SW_BPF_OUTPUT", 10}, {"PERF_COUNT_SW_CGROUP_SWITCHES", 11}, {"PERF_COUNT_SW_MAX", 12},
+        {"PERF_SAMPLE_IP", 1}, {"PERF_SAMPLE_TID", 2}, {"PERF_SAMPLE_TIME", 4}, {"PERF_SAMPLE_ADDR", 8},
+        {"PERF_SAMPLE_READ", 16}, {"PERF_SAMPLE_CALLCHAIN", 32}, {"PERF_SAMPLE_ID", 64}, {"PERF_SAMPLE_CPU", 128},
+        {"PERF_SAMPLE_PERIOD", 256}, {"PERF_SAMPLE_STREAM_ID", 512}, {"PERF_SAMPLE_RAW", 1024},
+        {"PERF_SAMPLE_BRANCH_STACK", 2048}, {"PERF_SAMPLE_REGS_USER", 4096, 'u'}, {"PERF_SAMPLE_STACK_USER", 8192},
+        {"PERF_SAMPLE_WEIGHT", 16384}, {"PERF_SAMPLE_DATA_SRC", 32768}, {"PERF_SAMPLE_IDENTIFIER", 65536},
+        {"PERF_SAMPLE_TRANSACTION", 131072}, {"PERF_SAMPLE_REGS_INTR", 262144}, {"PERF_SAMPLE_PHYS_ADDR", 524288},
+        {"PERF_SAMPLE_AUX", 1048576, 'u'}, {"PERF_SAMPLE_CGROUP", 2097152}, {"PERF_SAMPLE_DATA_PAGE_SIZE", 4194304},
+        {"PERF_SAMPLE_CODE_PAGE_SIZE", 8388608}, {"PERF_SAMPLE_WEIGHT_STRUCT", 16777216},
+        {"PERF_SAMPLE_MAX", 33554432}, {"PERF_FORMAT_TOTAL_TIME_ENABLED", 1}, {"PERF_FORMAT_TOTAL_TIME_RUNNING", 2},
+        {"PERF_FORMAT_ID", 4}, {"PERF_FORMAT_GROUP", 8}, {"PERF_FORMAT_LOST", 16}, {"PERF_FORMAT_MAX", 32},
+        {"PERF_IOC_FLAG_GROUP", 1}, {"UNAME26", 0x0020000}, {"ADDR_NO_RANDOMIZE", 0x0040000},
+        {"FDPIC_FUNCPTRS", 0x0080000}, {"MMAP_PAGE_ZERO", 0x0100000}, {"ADDR_COMPAT_LAYOUT", 0x0200000},
+        {"READ_IMPLIES_EXEC", 0x0400000}, {"ADDR_LIMIT_32BIT", 0x0800000}, {"SHORT_INODE", 0x1000000},
+        {"WHOLE_SECONDS", 0x2000000}, {"STICKY_TIMEOUTS", 0x4000000}, {"ADDR_LIMIT_3GB", 0x8000000}, {"PER_LINUX", 0},
+        {"PER_LINUX_32BIT", 0x0800000}, {"PER_LINUX_FDPIC", 0x0080000}, {"PER_SVR4", 0x4100001},
+        {"PER_SVR3", 0x5000002}, {"PER_SCOSVR3", 0x7000003}, {"PER_OSR5", 0x6000003}, {"PER_WYSEV386", 0x5000004},
+        {"PER_ISCR4", 0x4000005}, {"PER_BSD", 6}, {"PER_SUNOS", 0x4000006}, {"PER_XENIX", 0x5000007},
+        {"PER_LINUX32", 8}, {"PER_LINUX32_3GB", 0x8000008}, {"PER_IRIX32", 0x4000009}, {"PER_IRIXN32", 0x400000a},
+        {"PER_IRIX64", 0x400000b}, {"PER_RISCOS", 12}, {"PER_SOLARIS", 0x400000d}, {"PER_UW7", 0x410000e},
+        {"PER_OSF4", 15}, {"PER_HPUX", 16}, {"PER_MASK", 0xff},
+        {"PERF_EVENT_IOC_ENABLE", 0x2400, 'u'}, {"PERF_EVENT_IOC_DISABLE", 0x2401, 'u'},
+        {"PERF_EVENT_IOC_REFRESH", 0x2402, 'u'}, {"PERF_EVENT_IOC_RESET", 0x2403, 'u'},
+        {"PERF_EVENT_IOC_PERIOD", 0x40082404, 'L'}, {"PERF_EVENT_IOC_SET_OUTPUT", 0x2405, 'u'},
+        {"PERF_EVENT_IOC_SET_FILTER", 0x40082406, 'L'}, {"PERF_EVENT_IOC_ID", 0x80082407, 'L'},
+        {"PERF_EVENT_IOC_SET_BPF", 0x40042408, 'L'}, {"PERF_EVENT_IOC_PAUSE_OUTPUT", 0x40042409, 'L'},
+        {"PERF_EVENT_IOC_QUERY_BPF", 0xc008240a, 'L'}, {"PERF_EVENT_IOC_MODIFY_ATTRIBUTES", 0x4008240b, 'L'},
+        {"PERF_FLAG_FD_NO_GROUP", 1, 'L'}, {"PERF_FLAG_FD_OUTPUT", 2, 'L'}, {"PERF_FLAG_PID_CGROUP", 4, 'L'},
+        {"PERF_FLAG_FD_CLOEXEC", 8, 'L'}, {"PERF_ATTR_SIZE_VER0", 64}, {"PERF_ATTR_SIZE_VER1", 72},
+        {"PERF_ATTR_SIZE_VER2", 80}, {"PERF_ATTR_SIZE_VER3", 96}, {"PERF_ATTR_SIZE_VER4", 104},
+        {"PERF_ATTR_SIZE_VER5", 112}, {"PERF_ATTR_SIZE_VER6", 120}, {"PERF_ATTR_SIZE_VER7", 128},
+        {"PERF_ATTR_SIZE_VER8", 136}};
     if (name.empty()
         || !(name[0] == '_' || (name[0] >= 'A' && name[0] <= 'Z') || name[0] == 'm' || name[0] == 't' || name[0] == 'p'
              || name[0] == 'e' || name[0] == 'l'))
@@ -819,6 +874,16 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm) {
              "LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 15)\nLANDLOCK_ACCESS_NET_BIND_TCP (1ULL << 0)\n"
              "LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)\nLANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)\n"
              "LANDLOCK_SCOPE_SIGNAL (1ULL << 1)\n");
+#if !defined(FTL_OS_MACOS)
+    if (included("sys/ioctl.h")) {
+        text("_IOC_NONE 0U\n_IOC_WRITE 1U\n_IOC_READ 2U\n_IOC_NRBITS 8\n_IOC_TYPEBITS 8\n_IOC_SIZEBITS 14\n"
+             "_IOC_DIRBITS 2\n_IOC_NRSHIFT 0\n_IOC_TYPESHIFT 8\n_IOC_SIZESHIFT 16\n_IOC_DIRSHIFT 30\n");
+        fn("_IOC(d, t, n, s) (((d) << 30) | ((t) << 8) | ((n) << 0) | ((s) << 16))\n_IO(t, n) _IOC(0U, (t), (n), 0)\n"
+           "_IOR(t, n, s) _IOC(2U, (t), (n), sizeof(s))\n_IOW(t, n, s) _IOC(1U, (t), (n), sizeof(s))\n"
+           "_IOWR(t, n, s) _IOC(3U, (t), (n), sizeof(s))\n_IOC_DIR(r) (((r) >> 30) & 3)\n"
+           "_IOC_TYPE(r) (((r) >> 8) & 0xFF)\n_IOC_NR(r) (((r) >> 0) & 0xFF)\n_IOC_SIZE(r) (((r) >> 16) & 0x3FFF)\n");
+    }
+#endif
 #if defined(FTL_OS_MACOS)
     if (included("TargetConditionals.h"))
         text(
@@ -2486,6 +2551,9 @@ struct Preprocessor {
         SrcLoc loc = in[i].loc();
         bool marker = d.empty() && in[i].kind == Tok::IntLit;
         if (!marker) ++i;
+        if (!poisoned.empty() && !at_line_end() && in[i].kind == Tok::Ident
+            && (d == "define" || d == "undef" || d == "ifdef" || d == "ifndef")) [[unlikely]]
+            poisoned_use(in[i]);
         if (!open_reads.empty() && (d.starts_with("if") || d.starts_with("elif"))) note_tests(i, d.ends_with("def"), d == "ifndef");
         if (d == "define") {
             if (at_line_end()) fatal(loc, "no macro name given in #define directive");
@@ -2672,6 +2740,11 @@ struct Preprocessor {
                     text += tk.kind == Tok::StrLit ? "\"" + lx.strings[tk.str] + "\"" : String(spell(tk));
                 }
                 pragma_operator(at, std::move(text));
+            } else if (!at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_gcc
+                       && in[i + 1].kind == Tok::Ident && !in[i + 1].line_start
+                       && interner().name(in[i + 1].sym) == "poison") {
+                i += 2;
+                poison_names();
             } else if (lx.preprocessed && !at_line_end() && !(in[i].kind == Tok::Ident && in[i].sym == sym_once)) {
                 Token at = in[i];
                 pragma_operator(at, directive_text());
@@ -3097,6 +3170,70 @@ struct Preprocessor {
                 return;
             }
     }
+    Vec<u32> poisoned;
+    [[gnu::noinline]] void poison_names() {
+        for (; !at_line_end(); ++i) {
+            if (in[i].kind != Tok::Ident) fatal(in[i].loc(), "invalid #pragma GCC poison directive");
+            u32 sym = in[i].sym;
+            if (macros.find(sym) && !contains(poisoned, sym)) {
+                Diagnostic g;
+                g.loc = in[i].loc();
+                g.severity = DiagSeverity::Warning;
+                g.message = "poisoning existing macro \"" + String(interner().name(sym)) + "\"";
+                diag_report(std::move(g));
+            }
+            if (!contains(poisoned, sym)) poisoned.push_back(sym);
+            note_macro(sym);
+        }
+    }
+    [[gnu::noinline]] void poisoned_use(const Token& t) {
+        if (contains(poisoned, t.sym)) error(t.loc(), "attempt to use poisoned \"{}\"", interner().name(t.sym));
+    }
+    Vec<u64> pragma_messages_done;
+    [[gnu::noinline]] bool pragma_message_operator(const Token& str, const Token& op) {
+        SrcLoc loc{use_line(op), use_line(op) == op.line ? op.col : 1};
+        String sp = spell(str), d;
+        usize q = sp.find('"');
+        if (q == String::npos) return false;
+        for (usize i = q + 1; i + 1 < sp.size(); ++i)
+            d += sp[i] == '\\' && (sp[i + 1] == '"' || sp[i + 1] == '\\') ? sp[++i] : sp[i];
+        StringView s = d;
+        auto blank = [&](usize at) { return at < s.size() && (s[at] == ' ' || s[at] == '\t'); };
+        auto word = [&](StringView w) {
+            return s.starts_with(w) && (s.size() == w.size() || blank(w.size()) || s[w.size()] == '(' || s[w.size()] == '"');
+        };
+        auto skip_space = [&] {
+            while (blank(0)) s.remove_prefix(1);
+        };
+        skip_space();
+        int level = 0;
+        if (word("GCC")) {
+            s.remove_prefix(3);
+            skip_space();
+            level = word("error") ? 2 : word("warning") ? 1 : -1;
+            if (level < 0) return false;
+            s.remove_prefix(level == 2 ? 5 : 7);
+            skip_space();
+            loc.col = 1 + u32(d.size() - s.size());
+        } else if (!word("message") || lx.preprocessed) {
+            return false;
+        } else {
+            s.remove_prefix(7);
+        }
+        Vec<Token> toks;
+        String text(s);
+        if (!text.empty()) lex_code(text, loc, lx, toks);
+        usize j = !toks.empty() && toks[0].kind == Tok::LParen;
+        String msg;
+        for (; j < toks.size() && toks[j].kind == Tok::StrLit; ++j) msg += lx.strings[toks[j].str];
+        if (msg.empty() && level) return false;
+        u64 key = u64(loc.line) << 32 ^ u64(str.col) << 20 ^ str.line;
+        if (!contains(pragma_messages_done, key)) {
+            pragma_messages_done.push_back(key);
+            pp_message(loc, level, std::move(msg));
+        }
+        return level != 0;
+    }
     template <class Seq>
     bool pragma_push_pop(const Seq& seq, usize& k) {
         if (k + 3 >= seq.size() || seq[k + 1].kind != Tok::LParen || seq[k + 2].kind != Tok::StrLit
@@ -3107,6 +3244,11 @@ struct Preprocessor {
             while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.remove_prefix(1);
         };
         skip_space();
+        if (strict_directives && (s.starts_with("GCC") || s.starts_with("message"))
+            && pragma_message_operator(seq[k + 2], seq[k])) [[unlikely]] {
+            k += 3;
+            return true;
+        }
         if (program_files && s == "once") {
             once[program_files->id[cur_file]] = 1;
             k += 3;
@@ -3433,8 +3575,11 @@ struct Preprocessor {
                 continue;
             }
             args.back().push_back(seq[k]);
-            if constexpr (std::is_same_v<Seq, TokenSpan>)
+            if constexpr (std::is_same_v<Seq, TokenSpan>) {
                 if (args.back().size() > 1) args.back().back().space = gap(seq[k - 1], seq[k]);
+                if (!poisoned.empty() && kind == Tok::Ident) [[unlikely]]
+                    poisoned_use(seq[k]);
+            }
         }
         if (args.size() == 1 && args[0].empty()) args.clear();
     }
@@ -3455,6 +3600,8 @@ struct Preprocessor {
                 continue;
             }
             if (t.kind == Tok::Ident && needs_expansion_check(t.sym)) {
+                if (!poisoned.empty()) [[unlikely]]
+                    poisoned_use(t);
                 usize k = i, k0 = i, had = dst->size();
                 expansion_line = t.line;
                 if (try_expand_from(t, in, k)) {
@@ -3660,7 +3807,7 @@ struct Preprocessor {
         if (!program_files || program_files->units.empty()) return false;
         if (!open_ifs.empty()) end_of_input_in_group(open_ifs.back());
         restore(unit_saved);
-        next_counter = 0, pushed_macros.clear(), user_macros.clear();
+        next_counter = 0, pushed_macros.clear(), user_macros.clear(), poisoned.clear();
         if (share) note_unit_reads();
         if (++unit_at == program_files->units.size()) return false;
         static const u32 sym_tu_end = interner().intern("__ftl_tu_end");
@@ -4054,8 +4201,8 @@ struct Preprocessor {
         TokenSpan s = file_span(file);
         Vec<u8> braces;
         usize inside = 0, parens = 0;
-        bool is_static = false, is_const = false, call = false, ns = false, in_static = false, first = true;
-        auto fresh = [&] { is_static = is_const = call = ns = false, parens = 0, first = true; };
+        bool is_static = false, is_const = false, call = false, ns = false, in_static = false, first = true, init = false;
+        auto fresh = [&] { is_static = is_const = call = ns = init = false, parens = 0, first = true; };
         for (usize k = 0; k < s.size(); ++k) {
             Tok t = s[k].kind;
             if (t == Tok::Hash && s[k].line_start) {
@@ -4066,10 +4213,12 @@ struct Preprocessor {
             if (t == Tok::KwNamespace || (t == Tok::KwExtern && first)) ns = true;
             else if (t == Tok::KwStatic) is_static = true;
             else if (t == Tok::KwConst || t == Tok::KwConstexpr) is_const = true;
-            else if (t == Tok::Star) is_const = false;
+            else if (t == Tok::Star && !init) is_const = false;
+            else if (t == Tok::Comma && parens == 0) init = false;
             else if (t == Tok::LParen) call = true, ++parens;
             else if (t == Tok::RParen && parens) --parens;
             first = false;
+            if (t == Tok::Assign && parens == 0) init = true;
             bool ends = t == Tok::Semi || (parens == 0 && (t == Tok::Assign || t == Tok::LBrace));
             if (ends && is_static && !is_const && !(call && t == Tok::LBrace) && (!inside || in_static)) file_state[id] = 2;
             if (t == Tok::LBrace) {

@@ -1,6 +1,6 @@
 # warpcc
 
-**An open-source (MIT) C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.4.24`) adding pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), and ARM64 (`a64`) backend and runtime performance upgrades.**
+**An open-source (MIT) C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.4.28`) adding pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), compile-time plugins (`-DFTLC_PLUGINS`), and ARM64 (`a64`) backend and runtime performance upgrades.**
 
 > **Trademark & License Notice:** `warpcc` is an independent, modified fork of FTLC (`MIT License`, Copyright (c) 2026 Rysana, Inc.). Per Rysana's trademark policy, this modified distribution uses the distinct name `warpcc`. All upstream MIT and third-party notices in [LICENSE](LICENSE) are preserved intact, and all new modular C++23 subsystems are released under the same MIT License (`Copyright (c) 2026 Charles Scott Bradley`) for clean upstream PRs and independent open-source use.
 
@@ -55,8 +55,10 @@
 ## Building & Testing (C++23)
 
 ```sh
+make             # auto-bootstraps FTLC 0.4.28 if needed and builds native build/warpcc for the current host
 make all         # builds a64-macos, a64-linux, and x64-linux with 0 warnings
-make test-macos  # compiles and runs the 57-step C++23 verification suite
+make test-macos  # compiles and runs the C++23 verification suite on Apple Silicon macOS
+make test-linux  # compiles and runs the C++23 verification suite on ARM64/x64 Linux
 ```
 
 ## Verification Summary

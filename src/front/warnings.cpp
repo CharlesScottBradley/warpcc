@@ -1023,6 +1023,13 @@ int first_use(const Expr* e, const Var* v, const Expr** read) {
             const Vec<Expr*>& as = e->cargs();
             for (usize i = 0; i < as.size(); ++i) {
                 bool ref = !ps || (i < ps->size() && (*ps)[i]->kind == TypeKind::Ref);
+                const Expr* x = as[i];
+                if (ref && x->kind == ExprKind::Comma && x->a && x->a->kind == ExprKind::Call && x->b
+                    && x->b->kind == ExprKind::AddrOf && x->b->a && x->b->a->kind == ExprKind::Var
+                    && x->b->a->var->is_temp && x->b->a->var != v) {
+                    if (int r = first_use(x->a, v, read)) return r;
+                    continue;
+                }
                 if (ref && expr_mentions(as[i], v)) return UseUnsure;
                 if (int r = first_use(as[i], v, read)) return r;
             }
@@ -2507,7 +2514,7 @@ String Parser::gcc_type_name(const Type* t) {
         if (cv & Type::cv_volatile) q += "volatile ";
         if (x->cv) return self(self, x->unq, u8(cv | x->cv));
         if (x->kind == TypeKind::Ptr && !x->nullp && x->base->kind != TypeKind::Func) {
-            String b = self(self, x->base, x->pcv);
+            String b = self(self, x->base, u8(x->pcv | (x->const_pointee ? Type::cv_const : 0)));
             return b + (cxx() ? "*" : " *") + (cv ? (cv & Type::cv_const ? " const" : " volatile") : "");
         }
         if (x->chr) return q + Types::str(x);
@@ -2803,7 +2810,7 @@ void Parser::check_format(const Vec<Expr*>& args, usize fmt, usize first, bool s
         return !t || t->kind == TypeKind::TParam || t->kind == TypeKind::Dep || t->kind == TypeKind::Void ? nullptr : t;
     };
     auto mismatch = [&](usize at, const String& dir, const char* want, const char* what, const Type* t, usize k) {
-        if (int_conv && (rank(t) >= RankInt || rank(pointee(t)) >= RankInt)
+        if (int_conv && (rank(t) >= RankInt || (std::strchr(want, '*') && rank(pointee(t)) >= RankInt))
             && !format_type_known(args[k]->kind == ExprKind::AddrOf && args[k]->a ? args[k]->a : args[k], cxx()))
             return;
         SrcLoc where = format_char_loc(lit, at);

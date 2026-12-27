@@ -485,19 +485,25 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     }
     Expr* tied = nullptr;
     Vec<bool> tied_out(outs.size(), false);
+    auto bits = [&](Expr* e) {
+        if (!e->ty->is_float() || (e->ty->size != 4 && e->ty->size != 8)) return e;
+        Var* v = new_temp(e->ty, loc);
+        side = comma(side, assign(var_ref(v, loc), e));
+        return pun(deref(cast(addr_of(var_ref(v, loc)), ptr(e->ty->size == 4 ? uint_type : ulong_type)), loc));
+    };
     for (const Operand& o : ins) {
         Expr* e = decay(o.e);
         usize n = o.con.size() == 1 && o.con[0] >= '0' && o.con[0] <= '9' ? usize(o.con[0] - '0') : SIZE_MAX;
         if (n < outs.size() && out_lv[n]->is_lvalue() && e->ty->is_scalar() && out_lv[n]->ty->is_scalar()) {
             Var* v = new_temp(e->ty, loc);
             side = comma(side, assign(var_ref(v, loc), e));
-            if (!reg_only(o)) args.push_back(var_ref(v, loc));
+            if (!reg_only(o)) args.push_back(bits(var_ref(v, loc)));
             tied = comma(tied, assign(out_lv[n], cast(var_ref(v, loc), out_lv[n]->ty)));
             tied_out[n] = true;
             continue;
         }
         if (reg_only(o)) side = comma(side, cast(e, void_type));
-        else if (e->ty->is_scalar()) args.push_back(e);
+        else if (e->ty->is_scalar()) args.push_back(bits(e));
         else if (e->is_lvalue()) args.push_back(addr_of(e));
         else side = comma(side, cast(e, void_type));
     }
@@ -519,6 +525,13 @@ void Parser::asm_directives(String& text, SrcLoc loc) {
     else fatal(loc, "invalid inline assembly: {}", err);
 }
 
+Mutex asm_invalid_mu;
+Vec<Pair<u64, String>> asm_invalid_text;
+[[gnu::noinline]] const char* asm_invalid_message(u64 at) {
+    for (const auto& [where, text] : asm_invalid_text)
+        if (where == at) return text.c_str();
+    return "impossible constraint in 'asm'";
+}
 Stmt* Parser::asm_blob(
     const String& tmpl, Vec<AsmOperand>& outs, Vec<AsmOperand>& ins, const Vec<String>& clobbers, const Vec<u32>& labels,
     SrcLoc loc
@@ -718,7 +731,7 @@ Stmt* Parser::asm_blob(
     auto xmm_move = [&](const Op& x, bool load) {
         u32 size = x.o->e->ty->size;
         String reg = (size == 64 ? "%zmm" : size == 32 ? "%ymm" : "%xmm") + std::to_string(x.reg), mem = at(x.slot, base);
-        return String(size == 4 ? "movd " : size == 8 ? "movq " : size == 16 ? "movups " : "vmovups ")
+        return String(size == 4 ? "\1movd " : size == 8 ? "\1movq " : size == 16 ? "\1movups " : "vmovups ")
             + (load ? mem + ", " + reg : reg + ", " + mem) + "\n";
     };
     for (const Op& x : ops) {
@@ -820,12 +833,40 @@ Stmt* Parser::asm_blob(
         if (r != base) text += "movq " + at(slot, base) + ", " + reg64(r) + "\n";
     for (auto [r, slot] : save_slots)
         if (r == base) text += "movq " + at(slot, base) + ", " + reg64(r) + "\n";
-    String code;
-    asm_directives(text, loc);
-    if (String err = assemble_att(text, code); err.starts_with("invalid: "))
-        fatal(loc, "invalid inline assembly: {} in \"{}\"", err.c_str() + 9, tmpl);
-    else if (!err.empty())
-        unsupported(err + " in \"" + tmpl + "\"");
+    bool dual = text.contains('\1');
+    String invalid;
+    auto assemble = [&](bool vex) {
+        String t, code;
+        for (char c : text)
+            if (c != '\1') t += c;
+            else if (vex) t += 'v';
+        asm_directives(t, loc);
+        if (String err = assemble_att(t, code); err.starts_with("invalid: "))
+            invalid = "invalid inline assembly: " + err.substr(9) + " in \"" + tmpl + "\"";
+        else if (!err.empty())
+            unsupported(err + " in \"" + tmpl + "\"");
+        return code;
+    };
+    String code = assemble(false);
+    if (dual && invalid.empty()) {
+        u32 n = u32(code.size());
+        code = String{char(n), char(n >> 8), char(n >> 16), char(n >> 24)} + code + assemble(true);
+    }
+    if (!invalid.empty()) {
+        String msg = std::move(invalid);
+        if (!fn_ || !(fn_->declared_inline || fn_->in_class || fn_->tmpl_inst || fn_->constexpr_kind != 0))
+            fatal(loc, "{}", msg);
+        Stmt* mark = asm_impossible_stmt(loc);
+        for (const AsmOperand& o : outs)
+            if (o.e->kind == ExprKind::Var) {
+                Expr* p = mk(ExprKind::AddrOf, ptr(o.e->ty), loc);
+                p->a = o.e;
+                mark->expr = comma(mark->expr, cast(p, void_type));
+            }
+        Guard g(asm_invalid_mu);
+        asm_invalid_text.push_back({u64(loc.line) << 24 | min<u32>(loc.col, 0xffffff), std::move(msg)});
+        return mark;
+    }
     auto out_value = [&](Expr* v, Type* t) { return cast(t->kind == TypeKind::Bool ? cast(v, uchar_type) : v, t); };
     lx_.strings.push_back(std::move(code));
     if (direct) {
@@ -849,7 +890,7 @@ Stmt* Parser::asm_blob(
             used = max(used, k + 1);
         }
         Expr* call = mk(ExprKind::Syscall, long_type, loc);
-        call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1));
+        call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1) | (dual ? asm_blob_dual : 0));
         for (int k = 0; k < used; ++k) call->args().push_back(args[k] ? args[k] : int_lit(0, long_type, loc));
         if (direct_out) {
             if (!direct_out->o->e->is_lvalue()) fatal(loc, "an asm output operand must be an lvalue");
@@ -880,7 +921,7 @@ Stmt* Parser::asm_blob(
         }
     }
     Expr* call = mk(ExprKind::Syscall, long_type, loc);
-    call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1));
+    call->ival = asm_imm(AsmOp::Blob, i64(lx_.strings.size() - 1) | (dual ? asm_blob_dual : 0));
     if (buf) call->args().push_back(cast(decay(var_ref(buf, loc)), long_type));
     seq = comma(seq, call);
     for (Op& x : ops)
@@ -907,8 +948,12 @@ Stmt* Parser::asm_blob(
 
 void Parser::define_asm_functions() {
     for (AsmFile& af : asm_files_) resolve_asm_symbols(af);
+    UnorderedMap<const Func*, u32> symbol_of;
+    for (const auto& [sym, f] : asm_symbol_funcs_)
+        if (sym != f->name && asm_funcs_.contains(sym)) symbol_of.emplace(f, sym);
     for (Func* f : prog_.funcs) {
         auto it = asm_funcs_.find(f->name);
+        if (auto s = symbol_of.find(f); it == asm_funcs_.end() && s != symbol_of.end()) it = asm_funcs_.find(s->second);
         if (it == asm_funcs_.end() || f->lazy || f->runtime) continue;
         if (f->body) {
             bool c_weak = weak_unit_.contains(f), asm_weak = asm_weak_.contains(it->first);
@@ -954,6 +999,8 @@ void Parser::resolve_asm_symbols(AsmFile& af) {
         else if (const Entry* e = lookup(sym); e && e->kind == EntryKind::Var && static_cast<Var*>(e->p)->global)
             t.var = static_cast<Var*>(e->p);
         else if (e && e->kind == EntryKind::Func) t.fn = static_cast<Func*>(e->p), t.c_fn = true;
+        else if (auto a = asm_symbol_funcs_.find(sym); a != asm_symbol_funcs_.end())
+            t.fn = a->second, t.c_fn = true;
         else if (Func* r = runtime_func(name)) t.fn = r, t.c_fn = true;
         else if (parse_setup.main_optional) t.missing = true;
         else fatal(where, "assembly: '{}' is not defined: include its header in one of the C files", name);
@@ -2250,6 +2297,7 @@ void Parser::declared_type(const DeclSpec& ds, Type*& ty, u8& dcv, Expr*& init, 
             if (is_ref && cxx() && obj_const(src)) rcv |= Type::cv_const;
             ty = is_ref ? Types::ref(t) : ds.decltype_auto ? t : Types::unqual(t);
             if (is_ref) ty->pcv |= rcv;
+            if (ds.atomic_auto && !cxx()) ty = c_atomic_type(ty);
             if (proxy) ty->pcv = 0, dcv &= ~Var::obj_const;
             if (rref) ty->rref = true;
             init = src;
@@ -3090,6 +3138,12 @@ Stmt* Parser::statement() {
     return s;
 }
 
+void Parser::c_block_edge(bool enter) {
+    if (enter) scopes_.emplace_back();
+    else if (!scopes_.back().empty() || (!block_tags_.empty() && block_tags_.back().depth >= depth())) pop_scope();
+    else scopes_.pop_back();
+}
+
 Stmt* Parser::statement_scoped() {
     if (peek().kind == Tok::Ident && (peek().sym == sym_likely_mark_ || peek().sym == sym_unlikely_mark_)) {
         i8 l = peek().sym == sym_likely_mark_ ? 1 : -1;
@@ -3485,11 +3539,23 @@ Stmt* Parser::statement_inner() {
         expect(Tok::Semi);
         return mk_stmt(StmtKind::Empty, loc);
     }
+    struct CBlock {
+        Parser* p;
+        explicit CBlock(Parser* q) : p(q->cxx() || q->in_runtime() ? nullptr : q) {
+            if (p) [[unlikely]]
+                p->c_block_edge(true);
+        }
+        ~CBlock() {
+            if (p) [[unlikely]]
+                p->c_block_edge(false);
+        }
+    };
     switch (t.kind) {
         case Tok::LBrace: return block();
         case Tok::Semi: next(); return mk_stmt(StmtKind::Empty, loc);
         case Tok::KwIf: {
             next();
+            CBlock cb(this);
             bool elif = exchange(dup_elif_, false);
             Stmt* s = mk_stmt(StmtKind::If, loc);
             auto finish = [&](Stmt* r) {
@@ -3594,6 +3660,7 @@ Stmt* Parser::statement_inner() {
         }
         case Tok::KwWhile: {
             next();
+            CBlock cb(this);
             Stmt* s = mk_stmt(StmtKind::While, loc);
             s->unroll = unroll;
             if (warn_on(Warn::Parentheses)) check_assign_in_condition();
@@ -3625,6 +3692,7 @@ Stmt* Parser::statement_inner() {
         }
         case Tok::KwDo: {
             next();
+            CBlock cb(this);
             Stmt* s = mk_stmt(StmtKind::DoWhile, loc);
             s->unroll = unroll;
             break_depth_.push_back(depth());
@@ -3677,7 +3745,9 @@ Stmt* Parser::statement_inner() {
             if (starts_decl())
                 if (Stmt* r = range_for_decl()) return r;
             if (!accept(Tok::Semi)) {
-                if (starts_decl()) {
+                if (!cxx() && (is_ident(S_static_assert) || is_ident(S__Static_assert)) && peek(1).kind == Tok::LParen) {
+                    static_assertion();
+                } else if (starts_decl()) {
                     s->init = local_decl();
                 } else if (cxx() && is(Tok::KwUsing)) {
                     s->init = statement();
@@ -3740,6 +3810,7 @@ Stmt* Parser::statement_inner() {
             return jump_stmt(StmtKind::Continue, loc);
         case Tok::KwSwitch: {
             next();
+            CBlock cb(this);
             Stmt* s = mk_stmt(StmtKind::Switch, loc);
             expect(Tok::LParen);
             usize cfrom = pos_, cm = temps_.size();
