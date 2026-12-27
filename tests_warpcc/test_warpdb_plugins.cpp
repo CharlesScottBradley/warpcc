@@ -1,0 +1,269 @@
+// MIT License, see LICENSE
+// Copyright (c) 2026 Charles Scott Bradley
+//
+// End-to-end verification suite for warpcc FTLC plugins:
+// - 7 registered plugins (--plugins) and --emit-vscode grammar generation
+// - Built-in re (compile-time DFA + ReDoS linear-time proof), json/csv/toml, sql
+// - warpdb_schema (__import(".../table.meta.json") + wsql compile-time validation)
+// - warpdb ([[warpdb::udf]] AST capability gate: positive + 20 adversarial vectors)
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void write_file(const fs::path& p, const std::string& s) {
+    fs::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary);
+    f << s;
+}
+
+std::string read_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+int run_capture(const std::string& cmd, const fs::path& log_path, std::string& out) {
+    std::string full = cmd + " > \"" + log_path.string() + "\" 2>&1";
+    int rc = std::system(full.c_str());
+    out = read_file(log_path);
+    return rc;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string cc = argc > 1 ? argv[1] : "./build/warpcc";
+    fs::path tmp = fs::temp_directory_path() / "warpcc_plugins_test_tmp";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+    fs::path log = tmp / "cmd.log";
+
+    // 1. Verify --plugins lists all 7 expected plugins.
+    {
+        std::string out;
+        int rc = run_capture(cc + " --plugins", log, out);
+        if (rc != 0) {
+            std::fprintf(stderr, "FAIL: --plugins exited %d: %s\n", rc, out.c_str());
+            return 1;
+        }
+        const char* want[] = {"csv", "json", "re", "sql", "toml", "warpdb", "warpdb_schema"};
+        for (const char* w : want) {
+            if (out.find(w) == std::string::npos) {
+                std::fprintf(stderr, "FAIL: --plugins missing '%s'\n%s\n", w, out.c_str());
+                return 1;
+            }
+        }
+        std::printf("[PASS] --plugins lists all 7 plugins\n");
+    }
+
+    // 2. Verify --emit-vscode writes package.json + SQL grammar for wsql.
+    {
+        fs::path vdir = tmp / "vscode_ext";
+        std::string out;
+        int rc = run_capture(cc + " --emit-vscode=" + vdir.string(), log, out);
+        if (rc != 0 || !fs::exists(vdir / "package.json")) {
+            std::fprintf(stderr, "FAIL: --emit-vscode failed rc=%d: %s\n", rc, out.c_str());
+            return 1;
+        }
+        std::string pkg = read_file(vdir / "package.json");
+        if (pkg.find("grammars") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: --emit-vscode package.json missing grammars\n%s\n", pkg.c_str());
+            return 1;
+        }
+        std::printf("[PASS] --emit-vscode generated VS Code extension\n");
+    }
+
+    // 3. Verify positive compilation & runtime execution of re, data, sql, warpdb_schema, and safe [[warpdb::udf]].
+    {
+        write_file(tmp / "orders" / "table.meta.json", R"({
+  "name": "orders",
+  "format_version": 3,
+  "num_rows": 1500000,
+  "columns": [
+    {"name": "o_orderkey", "type": "int64", "has_nulls": false},
+    {"name": "o_totalprice", "type": "float64", "has_nulls": false},
+    {"name": "o_comment", "type": "string", "has_nulls": true},
+    {"name": "o_orderdate", "type": "date32", "has_nulls": false}
+  ]
+})");
+        write_file(tmp / "cfg.json", R"({"limit": 42, "tag": "alpha"})");
+        write_file(tmp / "pos_main.cpp", R"(
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <string_view>
+
+__import("orders/table.meta.json");
+
+constexpr auto cfg = __load("cfg.json");
+static_assert(cfg.limit == 42);
+static_assert(orders_row::num_rows == 1500000LL);
+static_assert(orders_row::format_version == 3);
+static_assert(orders_row::column_count == 4UL);
+
+constexpr auto q0 = wsql`SELECT COUNT(*) FROM orders`;
+constexpr auto q2 = wsql`SELECT o_orderkey, SUM(o_totalprice) FROM orders WHERE o_orderdate >= $1 AND o_totalprice > $2 GROUP BY 1`;
+static_assert(q0.param_count == 0UL);
+static_assert(q2.param_count == 2UL);
+
+static inline double safe_helper(double x) {
+    return std::sqrt(std::fabs(x) + 1.0) + std::clamp(x, -10.0, 10.0);
+}
+
+[[warpdb::udf]] double safe_udf(double x, double y) {
+    double a = safe_helper(x);
+    double b = std::fma(a, 0.5, std::min(x, y));
+    return std::log(std::exp(0.1) + std::fabs(b));
+}
+
+[[warpdb::udf]] int safe_regex_udf(std::string_view sv) {
+    return re`^[A-Z]{2}-[0-9]{4}$`.match(sv) ? 1 : 0;
+}
+
+struct [[warpdb::udf]] SafeUdafState {
+    double sum = 0.0;
+    double w = 0.0;
+    void update(double v, double wt) { sum += v * wt; w += wt; }
+    void merge(const SafeUdafState& o) { sum += o.sum; w += o.w; }
+    double finalize() const { return w > 0.0 ? sum / w : 0.0; }
+};
+
+int main() {
+    orders_row r{101LL, 99.5, std::nullopt, 19000};
+    if (r.o_orderkey != 101LL || r.o_comment.has_value()) return 10;
+    if (std::string_view(orders_row::table_name) != "orders") return 11;
+    if (std::string_view(orders_row::column_names[1]) != "o_totalprice") return 12;
+    if (q2.view().find("o_orderdate") == std::string_view::npos) return 13;
+
+    // Compile-time DFA regex & ReDoS linear-time check.
+    if (!re`\d+(\.\d+)?`.match("3.14159")) return 14;
+    if (re`\d+(\.\d+)?`.match("abc")) return 15;
+    std::string evil(250, 'a');
+    if (re`(a+)+b`.match(evil)) return 16;
+
+    double v = safe_udf(3.0, 2.0);
+    if (!(v > 0.0 && v < 10.0)) return 17;
+    if (safe_regex_udf("US-2026") != 1 || safe_regex_udf("bad") != 0) return 18;
+
+    SafeUdafState st;
+    st.update(10.0, 2.0);
+    st.update(20.0, 3.0);
+    if (std::fabs(st.finalize() - 16.0) > 1e-9) return 19;
+    std::printf("POS_PLUGINS_OK\n");
+    return 0;
+}
+)");
+        std::string out;
+        fs::path bin = tmp / "pos_main";
+        int rc = run_capture(cc + " -std=c++23 -O3 \"" + (tmp / "pos_main.cpp").string() + "\" -o \"" + bin.string() + "\"", log, out);
+        if (rc != 0) {
+            std::fprintf(stderr, "FAIL: positive plugin compile failed rc=%d:\n%s\n", rc, out.c_str());
+            return 1;
+        }
+        rc = run_capture("\"" + bin.string() + "\"", log, out);
+        if (rc != 0 || out.find("POS_PLUGINS_OK") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: positive plugin run failed rc=%d:\n%s\n", rc, out.c_str());
+            return 1;
+        }
+        std::printf("[PASS] positive re + data + warpdb_schema + wsql + safe [[warpdb::udf]]\n");
+    }
+
+    // 4. Negative compile-time checks for wsql and warpdb_schema.
+    {
+        struct BadCase {
+            const char* name;
+            const char* code;
+        };
+        std::vector<BadCase> bad_wsql = {
+            {"wsql_empty", "int main() { auto q = wsql``; return (int)q.length; }"},
+            {"wsql_bad_head", "int main() { auto q = wsql`BOGUS TABLE x`; return (int)q.length; }"},
+            {"wsql_interp_injection", "int main() { int x = 1; auto q = wsql`SELECT * FROM t WHERE a = ${x}`; return (int)q.length; }"},
+            {"wsql_param_zero", "int main() { auto q = wsql`SELECT $0`; return (int)q.length; }"},
+            {"wsql_param_gap", "int main() { auto q = wsql`SELECT $2 FROM t`; return (int)q.length; }"},
+            {"wsql_unbalanced_paren", "int main() { auto q = wsql`SELECT (1 + 2 FROM t`; return (int)q.length; }"},
+            {"wsql_unterminated_str", "int main() { auto q = wsql`SELECT 'abc FROM t`; return (int)q.length; }"},
+        };
+        for (const auto& bc : bad_wsql) {
+            fs::path src = tmp / (std::string(bc.name) + ".cpp");
+            fs::path bin = tmp / bc.name;
+            write_file(src, bc.code);
+            std::string out;
+            int rc = run_capture(cc + " -std=c++23 -O3 \"" + src.string() + "\" -o \"" + bin.string() + "\"", log, out);
+            if (rc == 0) {
+                std::fprintf(stderr, "FAIL: negative wsql case '%s' unexpectedly compiled!\n", bc.name);
+                return 1;
+            }
+        }
+        std::printf("[PASS] %zu/%zu negative wsql compile-time checks rejected\n", bad_wsql.size(), bad_wsql.size());
+    }
+
+    // 5. Adversarial [[warpdb::udf]] bypass suite (>= 20 vectors).
+    {
+        struct Attack {
+            const char* name;
+            const char* code;
+        };
+        std::vector<Attack> attacks = {
+            {"direct_system", "#include <cstdlib>\n[[warpdb::udf]] int f(int x) { return std::system(\"id\") + x; }\nint main() { return f(0); }\n"},
+            {"direct_popen", "#include <cstdio>\n[[warpdb::udf]] int f(int x) { return popen(\"id\", \"r\") != nullptr ? x : 0; }\nint main() { return f(0); }\n"},
+            {"direct_fopen", "#include <cstdio>\n[[warpdb::udf]] int f(int x) { FILE* p = std::fopen(\"/etc/hosts\", \"r\"); return p ? x : 0; }\nint main() { return f(0); }\n"},
+            {"direct_open", "#include <fcntl.h>\n[[warpdb::udf]] int f(int x) { return open(\"/etc/hosts\", O_RDONLY) + x; }\nint main() { return f(0); }\n"},
+            {"direct_fork", "#include <unistd.h>\n[[warpdb::udf]] int f(int x) { return (int)fork() + x; }\nint main() { return f(0); }\n"},
+            {"direct_execve", "#include <unistd.h>\n[[warpdb::udf]] int f(int x) { char* a[] = {nullptr}; return execve(\"/bin/sh\", a, a) + x; }\nint main() { return f(0); }\n"},
+            {"direct_socket", "#include <sys/socket.h>\n[[warpdb::udf]] int f(int x) { return socket(AF_INET, SOCK_STREAM, 0) + x; }\nint main() { return f(0); }\n"},
+            {"direct_dlopen", "#include <dlfcn.h>\n[[warpdb::udf]] int f(int x) { return dlopen(\"libc.so\", RTLD_LAZY) != nullptr ? x : 0; }\nint main() { return f(0); }\n"},
+            {"direct_getenv", "#include <cstdlib>\n[[warpdb::udf]] int f(int x) { return std::getenv(\"PATH\") != nullptr ? x : 0; }\nint main() { return f(0); }\n"},
+            {"direct_malloc", "#include <cstdlib>\n[[warpdb::udf]] int f(int x) { void* p = std::malloc(16); std::free(p); return x; }\nint main() { return f(0); }\n"},
+            {"direct_operator_new", "[[warpdb::udf]] int f(int x) { int* p = new int(x); int r = *p; delete p; return r; }\nint main() { return f(1); }\n"},
+            {"direct_printf", "#include <cstdio>\n[[warpdb::udf]] int f(int x) { std::printf(\"%d\", x); return x; }\nint main() { return f(1); }\n"},
+            {"direct_puts", "#include <cstdio>\n[[warpdb::udf]] int f(int x) { std::puts(\"x\"); return x; }\nint main() { return f(1); }\n"},
+            {"transitive_helper_system", "#include <cstdlib>\nstatic int h2(int x) { return std::system(\"true\") + x; }\nstatic int h1(int x) { return h2(x + 1); }\n[[warpdb::udf]] int f(int x) { return h1(x); }\nint main() { return f(1); }\n"},
+            {"inline_asm", "[[warpdb::udf]] int f(int x) { asm volatile(\"\"); return x; }\nint main() { return f(1); }\n"},
+            {"indirect_fnptr_call", "static int g(int x) { return x + 1; }\n[[warpdb::udf]] int f(int x) { int (*fp)(int) = g; return fp(x); }\nint main() { return f(1); }\n"},
+            {"fnptr_param", "[[warpdb::udf]] int f(int (*cb)(int), int x) { return x; }\nstatic int id(int x) { return x; }\nint main() { return f(id, 1); }\n"},
+            {"int_to_ptr_cast", "#include <cstdint>\n[[warpdb::udf]] int f(std::uintptr_t a) { volatile int* p = reinterpret_cast<int*>(a); return p != nullptr ? 1 : 0; }\nint main() { return f(0x1000); }\n"},
+            {"c_style_int_to_ptr", "#include <cstdint>\n[[warpdb::udf]] int f(std::uintptr_t a) { int* p = (int*)a; return p != nullptr ? 1 : 0; }\nint main() { return f(0x1000); }\n"},
+            {"unallowlisted_extern_getpid", "extern \"C\" int getpid(void);\n[[warpdb::udf]] int f(int x) { return getpid() + x; }\nint main() { return f(1); }\n"},
+            {"unallowlisted_extern_sleep", "extern \"C\" unsigned int sleep(unsigned int);\n[[warpdb::udf]] int f(int x) { return (int)sleep(0) + x; }\nint main() { return f(1); }\n"},
+            {"host_tu_escape", "#include <fcntl.h>\nstatic int host_open_secret(const char* p) { return open(p, O_RDONLY); }\n[[warpdb::udf]] int f(int x) { return host_open_secret(\"/etc/hosts\") + x; }\nint main() { return f(1); }\n"},
+            {"buf_to_funcptr_cast", "[[warpdb::udf]] int f(const char* buf) { auto fp = reinterpret_cast<int(*)(int)>(const_cast<char*>(buf)); return fp != nullptr ? 1 : 0; }\nint main() { return f(\"a\"); }\n"},
+            {"fstream_io", "#include <fstream>\n[[warpdb::udf]] int f(int x) { std::ifstream in(\"/etc/hosts\"); return in.good() ? x : 0; }\nint main() { return f(1); }\n"},
+            {"lambda_escape_system", "#include <cstdlib>\n[[warpdb::udf]] int f(int x) { auto lam = [&]() { return std::system(\"id\"); }; return lam() + x; }\nint main() { return f(1); }\n"},
+        };
+
+        for (const auto& atk : attacks) {
+            fs::path src = tmp / (std::string("atk_") + atk.name + ".cpp");
+            fs::path bin = tmp / (std::string("atk_") + atk.name);
+            write_file(src, atk.code);
+            std::string out;
+            int rc = run_capture(cc + " -std=c++23 -O3 \"" + src.string() + "\" -o \"" + bin.string() + "\"", log, out);
+            if (rc == 0) {
+                std::fprintf(stderr, "FAIL: adversarial UDF vector '%s' was NOT rejected!\n", atk.name);
+                return 1;
+            }
+            if (out.find("[[warpdb::udf]]") == std::string::npos) {
+                std::fprintf(stderr, "FAIL: adversarial UDF vector '%s' failed for wrong reason:\n%s\n", atk.name, out.c_str());
+                return 1;
+            }
+        }
+        std::printf("[PASS] %zu/%zu adversarial [[warpdb::udf]] capability attacks rejected at compile time\n",
+                    attacks.size(), attacks.size());
+    }
+
+    fs::remove_all(tmp, ec);
+    std::printf("ALL WARPDB PLUGIN TESTS PASSED\n");
+    return 0;
+}

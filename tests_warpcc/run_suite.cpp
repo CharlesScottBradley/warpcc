@@ -166,6 +166,12 @@ int main(int argc, char** argv) {
                      + "n = len(re.findall(r'\\tccmp\\s', d)); assert n >= 10, f'too few ccmp: {n}'; "
                      + "print(f'A64_CCMP_ASM PASS (ccmp count={n})')\""});
 
+    // --- Piece 6: FTLC Plugins Engine & WarpDB Plugins (re, data, sql, warpdb, warpdb_schema) ---
+    steps.push_back({"build_warpdb_plugins_test",
+                     cc + " -std=c++23 -O3 tests_warpcc/test_warpdb_plugins.cpp -o tests_warpcc/test_warpdb_plugins"});
+    steps.push_back({"run_warpdb_plugins_test",
+                     "./tests_warpcc/test_warpdb_plugins " + cc});
+
     int passed = 0;
     for (const auto& s : steps) {
         if (run_cmd(s.cmd) != 0) {

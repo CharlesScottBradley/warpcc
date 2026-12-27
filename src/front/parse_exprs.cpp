@@ -2552,9 +2552,13 @@ Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
         }
         return e;
     }
-    if (is_function_wrapper(e->ty)) return call_function(e, args, loc);
+    if (is_function_wrapper(e->ty)) {
+        if (view_on_) note_call(nullptr, "__warpcc_indirect_call", nullptr, args, loc);
+        return call_function(e, args, loc);
+    }
     bool fp = e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func;
     if (fp || (e->kind == ExprKind::Deref && e->ty->kind == TypeKind::Func)) {
+        if (view_on_) note_call(nullptr, "__warpcc_indirect_call", nullptr, args, loc);
         Type* fty = fp ? e->ty->base : e->ty;
         for (usize i = 0; cxx() && !in_runtime() && i < min(args.size(), fty->params.size()); ++i) {
             if (fty->params[i]->is_ptr()) check_qual_drop(args[i], fty->params[i]);

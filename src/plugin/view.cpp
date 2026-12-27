@@ -643,9 +643,14 @@ usize Parser::note_call(Func* callee, StringView name, Type* object, const Vec<E
 }
 
 Expr* Parser::call_overload_set_noted(const Entry* e, Vec<Expr*>& args, Vec<TArg>* explicit_args, SrcLoc loc) {
-    usize r = e && e->kind == EntryKind::Func       ? note_call(static_cast<Func*>(e->p), {}, nullptr, args, loc)
-            : e && e->kind == EntryKind::Template ? note_call(nullptr, {}, nullptr, args, loc)
-                                                  : ~usize{0};
+    usize r = ~usize{0};
+    if (e && e->kind == EntryKind::Func) {
+        r = note_call(static_cast<Func*>(e->p), {}, nullptr, args, loc);
+    } else if (e && e->kind == EntryKind::Template) {
+        const TemplateDef* td = static_cast<const TemplateDef*>(e->p);
+        String tname = td ? (ns_prefix(td->ns) + String(interner().name(td->name))) : String();
+        r = note_call(nullptr, tname, nullptr, args, loc);
+    }
     return noted_call(r, call_overload_set_impl(e, args, explicit_args, loc));
 }
 Expr* Parser::user_operator_noted(StringView op, Vec<Expr*> operands, SrcLoc loc, bool exact) {
