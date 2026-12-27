@@ -993,6 +993,14 @@ void Parser::open_punned_fields(const StructDef* a, const StructDef* b) {
 }
 
 Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
+    if (view_on_ && to && to->kind == TypeKind::Ptr && !to->nullp && e && e->ty) {
+        if (e->ty->is_integer() && !null_ptr_const(e))
+            note_call(nullptr, "__warpcc_int_to_ptr_cast", nullptr, {e}, e->loc);
+        else if (to->base && to->base->kind == TypeKind::Func && !null_ptr_const(e)
+                 && !(e->ty->kind == TypeKind::Ptr && e->ty->base && e->ty->base->kind == TypeKind::Func)
+                 && e->ty->kind != TypeKind::Func)
+            note_call(nullptr, "__warpcc_funcptr_cast", nullptr, {e}, e->loc);
+    }
     if (to->kind == TypeKind::Void && (e->ty == to || (e->ty->is_scalar() && e->kind != ExprKind::FuncRef)))
         return e->ty == to ? e : un(ExprKind::Cast, to, e);
     if (e->ty->bf_of && e->ty != to && same_type(e->ty, to)) [[unlikely]]

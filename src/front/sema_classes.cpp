@@ -106,7 +106,12 @@ void Parser::drop_base_copy_assigns(Type* cls, Vec<Func*>& cands) const {
 }
 
 Expr* Parser::noted_call(usize rec, Expr* call) {
-    if (rec < view_calls_.size() && call && call->kind == ExprKind::Call && call->fn) view_calls_[rec].callee = call->fn;
+    if (rec < view_calls_.size() && call) {
+        const Expr* x = call;
+        while (x && (x->kind == ExprKind::Comma || x->kind == ExprKind::Deref || x->kind == ExprKind::Cast))
+            x = x->kind == ExprKind::Comma ? x->b : x->a;
+        if (x && x->kind == ExprKind::Call && x->fn) view_calls_[rec].callee = x->fn;
+    }
     return call;
 }
 
