@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
     std::string rpath = macos ? "-Wl,-rpath,@executable_path" : "'-Wl,-rpath,$ORIGIN'";
     std::string id_math = macos ? "-install_name @rpath/libmath_cpp.dylib" : "-Wl,-soname,libmath_cpp.so";
     std::string id_hard = macos ? "-install_name @rpath/libhardened.dylib" : "-Wl,-soname,libhardened.so";
+    std::string id_st = macos ? "-install_name @rpath/libsingle_tls_io.dylib" : "-Wl,-soname,libsingle_tls_io.so";
     std::string id_omp = macos ? "-install_name @rpath/libomp_dot.dylib" : "-Wl,-soname,libomp_dot.so";
     std::string host_cc = macos ? "clang++" : "g++";
     std::string dl_flag = macos ? "" : "-ldl ";
@@ -66,6 +67,17 @@ int main(int argc, char** argv) {
                      + "assert l.scale_val(3)==57; assert l.sum7(1,2,3,4,5,6,7)==140; assert l.throw_and_catch(-5)==1005; "
                      + "assert l.tls_and_threads_test(11)==1; l.omp_sum_in_so.restype=ctypes.c_int64; "
                      + "assert l.omp_sum_in_so(1000)==500500; print('PYTHON_CTYPES PASS')\""});
+
+    // Single-threaded shared lib (no std::thread/OpenMP): malloc(16 KiB) + fopen/fprintf + errno + thread_local
+    steps.push_back({"build_single_tls_io_so",
+                     cc + " -std=c++23 -O3 -shared -fPIC " + id_st + " tests_warpcc/libsingle_tls_io.cpp -o tests_warpcc/libsingle_tls_io" + ext});
+    steps.push_back({"run_single_tls_io_python_ctypes",
+                     "python3 -c \"import ctypes, json, os, tempfile; l=ctypes.CDLL('./tests_warpcc/libsingle_tls_io" + ext
+                     + "'); l.single_threaded_io_and_alloc.argtypes=[ctypes.c_char_p, ctypes.c_int]; "
+                     + "l.single_threaded_io_and_alloc.restype=ctypes.c_int; "
+                     + "p=os.path.join(tempfile.gettempdir(),'warpcc_st_io.json'); "
+                     + "r=l.single_threaded_io_and_alloc(p.encode(), 10); assert r==42030, r; "
+                     + "d=json.load(open(p)); assert d=={'tls':42,'sum':30}, d; os.remove(p); print('SINGLE_TLS_IO PASS')\""});
 
     // --- Piece 2: External Shared-Library Linking ---
     steps.push_back({"build_zlib_link",
