@@ -1293,7 +1293,7 @@ Options parse_args(int argc, char** argv) {
     if (o.link.wrapv) Ftl::sanitize.checks &= ~(Ftl::SanSignedOverflow | Ftl::SanShiftBase);
     else if (trapv) Ftl::sanitize.checks |= Ftl::SanSignedOverflow, Ftl::sanitize.abort |= Ftl::SanSignedOverflow;
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
-    if (!pic_option.empty() && !o.link.pie && !Ftl::target_os_macos)
+    if (!pic_option.empty() && !o.link.pie && !o.shared && !Ftl::target_os_macos)
         note_no_effect(pic_option + (Ftl::target_can_pie ? " only defines its macros: -pie makes a position-independent executable"
                                                          : " has no effect: FTLC's executables load at a fixed address"));
     if (o.link.hardened && !ssp_given && !Ftl::target_has_stack_protector)
@@ -1406,8 +1406,6 @@ Options parse_args(int argc, char** argv) {
         o.predefs.insert(0, o.link.ssp_all ? "#define __SSP_ALL__ 2\n"
                             : o.link.ssp ? "#define __SSP__ 1\n" : "#define __SSP_STRONG__ 3\n");
     if (o.shared && !o.pic) o.pic = 2;
-    if (o.pic && !o.shared && !o.link.pie && !pic_option.empty())
-        note_no_effect(pic_option + " has no effect: FTLC's executables load at a fixed address");
     if (o.pic)
         o.predefs.insert(0, std::format("#define __pic__ {0}\n#define __PIC__ {0}\n", int(o.pic))
                                 + (o.pie ? std::format("#define __pie__ {0}\n#define __PIE__ {0}\n", int(o.pie)) : ""));

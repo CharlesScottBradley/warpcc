@@ -113,9 +113,13 @@ Program Parser::run() {
                     linux_dyn = true;
                     break;
                 }
-        if (linux_dyn && runtime_func("__ftl_shared_tls_get")) {
-            prog_.roots.push_back(rt("__ftl_shared_tls_get"));
-            drain_lazy();
+        if (linux_dyn) {
+            if (!runtime_func("__ftl_shared_tls_get") && lx_.lib_load)
+                demand_records(interner().intern("__ftl_shared_tls_get"));
+            if (runtime_func("__ftl_shared_tls_get")) {
+                prog_.roots.push_back(rt("__ftl_shared_tls_get"));
+                drain_lazy();
+            }
         }
     }
     f64 fv;
