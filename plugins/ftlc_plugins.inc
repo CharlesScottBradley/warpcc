@@ -3,5 +3,8 @@
 #include "data/toml.cpp"
 #include "sql/sql.cpp"
 #include "regex/re.cpp"
+#include "si/si.cpp"
+#include "soa/soa.cpp"
+#include "layout/layout.cpp"
 #include "warpdb/udf_guard.cpp"
 #include "warpdb/warpdb_schema.cpp"

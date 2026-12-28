@@ -14,34 +14,22 @@ inline Cond invert(Cond c) { return static_cast<Cond>(c ^ 1); }
 inline u32 add_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
     return 0x11000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
 }
-inline u32 adds_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
-    return 0x31000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
-}
 inline u32 sub_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
     return 0x51000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
 }
-inline u32 subs_imm(u32 sf, u32 rd, u32 rn, u32 imm12, u32 lsl12 = 0) {
-    return 0x71000000u | sf << 31 | lsl12 << 22 | (imm12 & 0xFFF) << 10 | rn << 5 | rd;
-}
+inline u32 subs_imm(u32 sf, u32 rd, u32 rn, u32 imm12) { return 0x71000000u | sf << 31 | (imm12 & 0xFFF) << 10 | rn << 5 | rd; }
 inline u32 cmp_imm(u32 sf, u32 rn, u32 imm12) { return subs_imm(sf, ZR, rn, imm12); }
 inline u32 cmn_imm(u32 sf, u32 rn, u32 imm12) { return 0x31000000u | sf << 31 | (imm12 & 0xFFF) << 10 | rn << 5 | ZR; }
 inline u32 add_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
     return 0x0B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
 }
-inline u32 adds_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
-    return 0x2B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
-}
 inline u32 sub_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
     return 0x4B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
 }
-inline u32 add_ext(bool sub, u32 rd, u32 rn, u32 rm, u32 option, u32 imm3) {
-    return (sub ? 0xCB200000u : 0x8B200000u) | rm << 16 | option << 13 | imm3 << 10 | rn << 5 | rd;
+inline u32 add_ext(bool sub, u32 rd, u32 rn, u32 rm, u32 option, u32 imm3, u32 sf = 1) {
+    return (sub ? 0x4B200000u : 0x0B200000u) | sf << 31 | rm << 16 | option << 13 | imm3 << 10 | rn << 5 | rd;
 }
-inline u32 subs_reg(u32 sf, u32 rd, u32 rn, u32 rm, u32 shift = 0, u32 amt = 0) {
-    return 0x6B000000u | sf << 31 | shift << 22 | rm << 16 | amt << 10 | rn << 5 | rd;
-}
-inline u32 adc(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x1A000000u | sf << 31 | rm << 16 | rn << 5 | rd; }
-inline u32 sbc(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x5A000000u | sf << 31 | rm << 16 | rn << 5 | rd; }
+inline u32 subs_reg(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x6B000000u | sf << 31 | rm << 16 | rn << 5 | rd; }
 inline u32 cmp_reg(u32 sf, u32 rn, u32 rm) { return subs_reg(sf, ZR, rn, rm); }
 inline u32 mov_sp(u32 rd, u32 rn) { return add_imm(1, rd, rn, 0); }
 
@@ -54,26 +42,12 @@ inline u32 mvn(u32 sf, u32 rd, u32 rm) { return logic_reg(Logic::Orr, sf, rd, ZR
 inline i32 bitmask_imm(u64 v, u32 sf) {
     if (!sf) v = (v & 0xFFFFFFFFu) | v << 32;
     if (v == 0 || v == ~u64{0}) return -1;
-    u32 size = 64;
-    while (size > 2) {
-        u32 h = size / 2;
-        u64 mask = (u64{1} << h) - 1;
-        if ((v & mask) != ((v >> h) & mask)) break;
-        size = h;
-    }
-    u64 emask = size == 64 ? ~u64{0} : (u64{1} << size) - 1;
-    u64 e = v & emask;
-    for (u32 r = 0; r < size; ++r) {
-        u64 rot = r == 0 ? e : ((e >> r) | (e << (size - r))) & emask;
-        if (rot & 1 && ((rot + 1) & rot) == 0) {
-            u32 ones = u32(__builtin_popcountll(rot));
-            u32 immr = (size - r) % size;
-            u32 imms = (~(size * 2 - 1) & 0x3F) | (ones - 1);
-            u32 n = size == 64 ? 1 : 0;
-            return i32(n << 12 | immr << 6 | (imms & 0x3F));
-        }
-    }
-    return -1;
+    u32 r = u32(std::countr_zero(v & ~std::rotl(v, 1)));
+    u64 run = std::rotr(v, int(r));
+    u32 size = u32(std::countr_zero(run & (run + 1)));
+    if (!std::has_single_bit(size) || std::rotr(v, int(size)) != v) return -1;
+    u32 immr = (0u - r) & (size - 1), imms = (0u - 2 * size) & 63;
+    return i32(u32(size == 64) << 12 | immr << 6 | imms | (u32(std::countr_one(run)) - 1));
 }
 inline u32 logic_imm(Logic op, u32 sf, u32 rd, u32 rn, u32 nimm) {
     u32 opc = u32(op) >> 29;
@@ -99,12 +73,16 @@ inline u32 asrv(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x1AC02800u | sf << 31 
 inline u32 rorv(u32 sf, u32 rd, u32 rn, u32 rm) { return 0x1AC02C00u | sf << 31 | rm << 16 | rn << 5 | rd; }
 inline u32 rbit(u32 sf, u32 rd, u32 rn) { return 0x5AC00000u | sf << 31 | rn << 5 | rd; }
 inline u32 rev(u32 sf, u32 rd, u32 rn) { return (sf ? 0xDAC00C00u : 0x5AC00800u) | rn << 5 | rd; }
+inline u32 rev16(u32 sf, u32 rd, u32 rn) { return 0x5AC00400u | sf << 31 | rn << 5 | rd; }
 inline u32 clz(u32 sf, u32 rd, u32 rn) { return 0x5AC01000u | sf << 31 | rn << 5 | rd; }
 inline u32 sbfm(u32 sf, u32 rd, u32 rn, u32 immr, u32 imms) {
     return 0x13000000u | sf << 31 | sf << 22 | immr << 16 | imms << 10 | rn << 5 | rd;
 }
 inline u32 ubfm(u32 sf, u32 rd, u32 rn, u32 immr, u32 imms) {
     return 0x53000000u | sf << 31 | sf << 22 | immr << 16 | imms << 10 | rn << 5 | rd;
+}
+inline u32 extr(u32 sf, u32 rd, u32 rn, u32 rm, u32 s) {
+    return 0x13800000u | sf << 31 | sf << 22 | rm << 16 | s << 10 | rn << 5 | rd;
 }
 inline u32 lsl_imm(u32 sf, u32 rd, u32 rn, u32 s) {
     u32 w = sf ? 64 : 32;
@@ -125,6 +103,7 @@ inline u32 csinc(u32 sf, u32 rd, u32 rn, u32 rm, Cond c) {
     return 0x1A800400u | sf << 31 | rm << 16 | c << 12 | rn << 5 | rd;
 }
 inline u32 cset(u32 sf, u32 rd, Cond c) { return csinc(sf, rd, ZR, ZR, invert(c)); }
+inline u32 csinv(u32 sf, u32 rd, u32 rn, u32 rm, Cond c) { return 0x5A800000u | sf << 31 | rm << 16 | c << 12 | rn << 5 | rd; }
 inline u32 csneg(u32 sf, u32 rd, u32 rn, u32 rm, Cond c) { return 0x5A800400u | sf << 31 | rm << 16 | c << 12 | rn << 5 | rd; }
 inline u32 ccmp_reg(u32 sf, u32 rn, u32 rm, u32 nzcv, Cond c) { return 0x7A400000u | sf << 31 | rm << 16 | c << 12 | rn << 5 | nzcv; }
 inline u32 ccmp_imm(u32 sf, u32 rn, u32 imm5, u32 nzcv, Cond c) { return ccmp_reg(sf, rn, imm5, nzcv, c) | 1u << 11; }
@@ -177,6 +156,9 @@ inline u32 ldstp(bool load, bool fp, u32 mode, u32 rt, u32 rt2, u32 rn, i32 off)
 inline u32 ldstp_w(bool load, bool fp, u32 rt, u32 rt2, u32 rn, i32 off) {
     return (fp ? 0x2D000000u : 0x29000000u) | u32{load} << 22 | (u32(off / 4) & 0x7F) << 15 | rt2 << 10 | rn << 5 | rt;
 }
+inline u32 ldpsw(u32 rt, u32 rt2, u32 rn, i32 off) {
+    return 0x69400000u | (u32(off / 4) & 0x7F) << 15 | rt2 << 10 | rn << 5 | rt;
+}
 inline u32 ldstp_q(bool load, u32 mode, u32 rt, u32 rt2, u32 rn, i32 off) {
     return 0xAC000000u | mode << 23 | u32{load} << 22 | (u32(off / 16) & 0x7F) << 15 | rt2 << 10 | rn << 5 | rt;
 }
@@ -194,24 +176,25 @@ inline u32 ldar(u32 size, u32 rt, u32 rn) { return size << 30 | 0x08DFFC00u | rn
 inline u32 stlr(u32 size, u32 rt, u32 rn) { return size << 30 | 0x089FFC00u | rn << 5 | rt; }
 inline u32 ldaxr(u32 size, u32 rt, u32 rn) { return size << 30 | 0x085FFC00u | rn << 5 | rt; }
 inline u32 stlxr(u32 size, u32 rs, u32 rt, u32 rn) { return size << 30 | 0x0800FC00u | rs << 16 | rn << 5 | rt; }
-inline u32 cas(u32 size, u32 ar, u32 rs, u32 rt, u32 rn) {
-    return size << 30 | 0x08A07C00u | ((ar >> 1) & 1) << 22 | (ar & 1) << 15 | rs << 16 | rn << 5 | rt;
-}
-inline u32 casal(u32 size, u32 rs, u32 rt, u32 rn) { return cas(size, 3, rs, rt, rn); }
+inline u32 ldaxp(u32 rt, u32 rt2, u32 rn) { return 0xC87F8000u | rt2 << 10 | rn << 5 | rt; }
+inline u32 stlxp(u32 rs, u32 rt, u32 rt2, u32 rn) { return 0xC8208000u | rs << 16 | rt2 << 10 | rn << 5 | rt; }
+inline u32 casal(u32 size, u32 rs, u32 rt, u32 rn) { return size << 30 | 0x08E0FC00u | rs << 16 | rn << 5 | rt; }
 inline u32 caspal(u32 rs, u32 rt, u32 rn) { return 0x4860FC00u | rs << 16 | rn << 5 | rt; }
-inline u32 swp(u32 size, u32 ar, u32 rs, u32 rt, u32 rn) {
-    return size << 30 | 0x38208000u | (ar & 3) << 22 | rs << 16 | rn << 5 | rt;
-}
-inline u32 swpal(u32 size, u32 rs, u32 rt, u32 rn) { return swp(size, 3, rs, rt, rn); }
+inline u32 swpal(u32 size, u32 rs, u32 rt, u32 rn) { return size << 30 | 0x38E08000u | rs << 16 | rn << 5 | rt; }
 enum class LdOp : u32 { Add = 0, Clr = 1, Eor = 2, Set = 3 };
-inline u32 ldop(LdOp op, u32 size, u32 ar, u32 rs, u32 rt, u32 rn) {
-    return size << 30 | 0x38200000u | (ar & 3) << 22 | rs << 16 | u32(op) << 12 | rn << 5 | rt;
+inline u32 ldopal(LdOp op, u32 size, u32 rs, u32 rt, u32 rn) {
+    return size << 30 | 0x38E00000u | rs << 16 | u32(op) << 12 | rn << 5 | rt;
 }
-inline u32 ldopal(LdOp op, u32 size, u32 rs, u32 rt, u32 rn) { return ldop(op, size, 3, rs, rt, rn); }
 inline u32 svc0() { return 0xD4000001u; }
 inline u32 nop() { return 0xD503201Fu; }
 inline u32 yield() { return 0xD503203Fu; }
 inline u32 dmb_ish() { return 0xD5033BBFu; }
+inline u32 dsb_ish() { return 0xD5033B9Fu; }
+inline u32 isb() { return 0xD5033FDFu; }
+inline u32 dc_cvau(u32 rt) { return 0xD50B7B20u | rt; }
+inline u32 ic_ivau(u32 rt) { return 0xD50B7520u | rt; }
+inline u32 mrs_ctr(u32 rt) { return 0xD53B0020u | rt; }
+inline u32 dmb_ishld() { return 0xD50339BFu; }
 inline u32 brk0() { return 0xD4200000u; }
 inline u32 mrs_tpidr(u32 rt) { return 0xD53BD040u | rt; }
 inline u32 msr_tpidr(u32 rt) { return 0xD51BD040u | rt; }
@@ -234,204 +217,138 @@ inline u32 fcvt_d_s(u32 rd, u32 rn) { return 0x1E22C000u | rn << 5 | rd; }
 inline u32 fcvt_s_d(u32 rd, u32 rn) { return 0x1E624000u | rn << 5 | rd; }
 inline u32 fcmp(u32 dbl, u32 rn, u32 rm) { return 0x1E202000u | dbl << 22 | rm << 16 | rn << 5; }
 inline u32 fcmpe(u32 dbl, u32 rn, u32 rm) { return fcmp(dbl, rn, rm) | 0x10; }
+inline u32 fccmp(u32 dbl, u32 rn, u32 rm, u32 nzcv, Cond c, bool signals) {
+    return 0x1E200400u | dbl << 22 | rm << 16 | c << 12 | rn << 5 | u32{signals} << 4 | nzcv;
+}
 inline u32 fcsel(u32 dbl, u32 rd, u32 rn, u32 rm, Cond c) {
     return 0x1E200C00u | dbl << 22 | rm << 16 | c << 12 | rn << 5 | rd;
 }
 inline u32 fmadd(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
     return 0x1F000000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
 }
-inline u32 fmsub(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
-    return 0x1F008000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
-}
-inline u32 fnmadd(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
-    return 0x1F200000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
-}
-inline u32 fnmsub(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
-    return 0x1F208000u | dbl << 22 | rm << 16 | ra << 10 | rn << 5 | rd;
-}
+inline u32 fmadd_form(bool negate, bool sub, u32 w) { return w | u32{negate} << 21 | u32{sub} << 15; }
 inline u32 scvtf(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E220000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
 inline u32 ucvtf(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E230000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
 inline u32 fcvtzs(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E380000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
+inline u32 fcvtzu(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E390000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
 inline u32 fmov_to_gpr(u32 sf, u32 rd, u32 vn) { return (sf ? 0x9E660000u : 0x1E260000u) | vn << 5 | rd; }
 inline u32 fmov_from_gpr(u32 sf, u32 vd, u32 rn) { return (sf ? 0x9E670000u : 0x1E270000u) | rn << 5 | vd; }
 enum class VOp3 : u32 { FAdd = 0x4E20D400, FSub = 0x4EA0D400, FMul = 0x6E20DC00, FDiv = 0x6E20FC00, Orr = 0x4EA01C00 };
 inline u32 vop3(VOp3 op, u32 dbl, u32 rd, u32 rn, u32 rm) { return u32(op) | dbl << 22 | rm << 16 | rn << 5 | rd; }
 inline u32 vfsqrt(u32 dbl, u32 rd, u32 rn) { return 0x6EA1F800u | dbl << 22 | rn << 5 | rd; }
+inline u32 vfmisc(u32 word, u32 dbl, u32 rd, u32 rn) { return word | dbl << 22 | rn << 5 | rd; }
+constexpr u32 vfabs = 0x4EA0F800, vfneg = 0x6EA0F800, vscvtf = 0x4E21D800, vfcvtzs = 0x4EA1B800;
+constexpr u32 vfmla = 0x4E20CC00, vfcmgt = 0x6EA0E400, vfcmge = 0x6E20E400, vfcmeq = 0x4E20E400;
+inline u32 vf3(u32 word, u32 dbl, u32 rd, u32 rn, u32 rm) { return word | dbl << 22 | rm << 16 | rn << 5 | rd; }
+inline u32 vfmul_lane0(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4F809000u | dbl << 22 | rm << 16 | rn << 5 | rd; }
 inline u32 vmov(u32 rd, u32 rn) { return vop3(VOp3::Orr, 0, rd, rn, rn); }
 inline u32 vdup_lane0(u32 dbl, u32 rd, u32 rn) { return (dbl ? 0x4E080400u : 0x4E040400u) | rn << 5 | rd; }
 inline u32 vdup_byte(u32 rd, u32 rn) { return 0x4E010C00u | rn << 5 | rd; }
 inline u32 vmovi_zero(u32 rd) { return 0x6F00E400u | rd; }
-inline u32 vmovi_16b(u32 rd, u32 imm8) {
-    return 0x4F00E400u | ((imm8 >> 5) & 7u) << 16 | (imm8 & 31u) << 5 | rd;
-}
 inline u32 vins_d1(u32 rd, u32 rn) { return 0x4E181C00u | rn << 5 | rd; }
+inline u32 vreg3(u32 word, u32 rd, u32 rn, u32 rm) { return word | rm << 16 | rn << 5 | rd; }
+inline u32 vsame(u32 u, u32 size, u32 opc, u32 rd, u32 rn, u32 rm) {
+    return vreg3(0x4E200400u | u << 29 | size << 22 | opc << 11, rd, rn, rm);
+}
+inline u32 vlong(bool high, u32 u, u32 size, u32 opc, u32 rd, u32 rn, u32 rm) {
+    return vreg3(0x0E200000u | u32{high} << 30 | u << 29 | size << 22 | opc << 12, rd, rn, rm);
+}
+inline u32 vmull(bool high, bool uns, u32 size, u32 rd, u32 rn, u32 rm) { return vlong(high, uns, size, 12, rd, rn, rm); }
+inline u32 vmisc(bool q, u32 u, u32 size, u32 opc, u32 rd, u32 rn) {
+    return 0x0E200800u | u32{q} << 30 | u << 29 | size << 22 | opc << 12 | rn << 5 | rd;
+}
+inline u32 vneg(u32 size, u32 rd, u32 rn) { return vmisc(true, 1, size, 11, rd, rn); }
+inline u32 vabs(u32 size, u32 rd, u32 rn) { return vmisc(true, 0, size, 11, rd, rn); }
+inline u32 vnot(u32 rd, u32 rn) { return vmisc(true, 1, 0, 5, rd, rn); }
+inline u32 vsign(u32 size, u32 rd, u32 rn) { return vmisc(true, 0, size, 10, rd, rn); }
+inline u32 vxtn(u32 size, u32 rd, u32 rn) { return vmisc(false, 0, size, 18, rd, rn); }
+inline u32 vrev64(u32 size, u32 rd, u32 rn) { return vmisc(true, 0, size, 0, rd, rn); }
+inline u32 vaddlp(u32 size, u32 rd, u32 rn) { return vmisc(true, 1, size, 2, rd, rn); }
+inline u32 vadalp(u32 size, u32 rd, u32 rn) { return vmisc(true, 1, size, 6, rd, rn); }
+inline u32 vpermute(u32 size, u32 opc, u32 rd, u32 rn, u32 rm) { return vreg3(0x4E000800u | size << 22 | opc << 12, rd, rn, rm); }
+inline u32 vext(u32 rd, u32 rn, u32 rm, u32 bytes) { return vreg3(0x6E000000u | bytes << 11, rd, rn, rm); }
+inline u32 vtbl(u32 rd, u32 rn, u32 rm) { return vreg3(0x4E000000u, rd, rn, rm); }
+inline u32 vshift(bool q, u32 u, u32 opc, u32 immhb, u32 rd, u32 rn) {
+    return 0x0F000400u | u32{q} << 30 | u << 29 | immhb << 16 | opc << 11 | rn << 5 | rd;
+}
+inline u32 vshr(bool uns, u32 size, u32 rd, u32 rn, u32 n) { return vshift(true, uns, 0, (16u << size) - n, rd, rn); }
+inline u32 vshl(u32 size, u32 rd, u32 rn, u32 n) { return vshift(true, 0, 10, (8u << size) + n, rd, rn); }
+inline u32 vsri(u32 size, u32 rd, u32 rn, u32 n) { return vshift(true, 1, 8, (16u << size) - n, rd, rn); }
+inline u32 vxtl(bool uns, u32 size, u32 rd, u32 rn, bool high = false) { return vshift(high, uns, 20, 8u << size, rd, rn); }
+inline u32 vdup_lane(u32 size, u32 rd, u32 rn, u32 lane) { return 0x4E000400u | (2 * lane + 1) << (16 + size) | rn << 5 | rd; }
+inline u32 vdup_gpr(u32 size, u32 rd, u32 rn) { return 0x4E000C00u | 1u << (16 + size) | rn << 5 | rd; }
+inline u32 vins_lane(u32 size, u32 rd, u32 to, u32 rn, u32 from) {
+    return 0x6E000400u | (2 * to + 1) << (16 + size) | from << (11 + size) | rn << 5 | rd;
+}
+inline u32 vins_gpr(u32 size, u32 rd, u32 to, u32 rn) { return 0x4E001C00u | (2 * to + 1) << (16 + size) | rn << 5 | rd; }
+inline u32 vumov(u32 size, u32 rd, u32 rn, u32 lane) {
+    return 0x0E003C00u | u32{size == 3} << 30 | (2 * lane + 1) << (16 + size) | rn << 5 | rd;
+}
+inline u32 vlogic(u32 u, u32 size, u32 rd, u32 rn, u32 rm) { return vsame(u, size, 3, rd, rn, rm); }
+inline u32 vbsl(u32 rd, u32 rn, u32 rm) { return vlogic(1, 1, rd, rn, rm); }
+inline u32 vbit(u32 rd, u32 rn, u32 rm) { return vlogic(1, 2, rd, rn, rm); }
+inline u32 vbif(u32 rd, u32 rn, u32 rm) { return vlogic(1, 3, rd, rn, rm); }
+inline u32 vmovi(u32 op, u32 cmode, u32 imm8, u32 rd) {
+    return 0x4F000400u | op << 29 | (imm8 >> 5) << 16 | cmode << 12 | (imm8 & 31) << 5 | rd;
+}
+inline u32 vmovi_for(u64 v, u32 rd) {
+    bool mask = true;
+    u32 bits = 0;
+    for (u32 k = 0; k < 8; ++k) {
+        u32 b = u32(v >> (8 * k)) & 255;
+        mask &= b == 0 || b == 255, bits |= (b & 1) << k;
+    }
+    if (mask) return vmovi(1, 14, bits, rd);
+    if (v == (v & 255) * 0x0101010101010101u) return vmovi(0, 14, u32(v & 255), rd);
+    if (u32(v) != v >> 32) return 0;
+    for (u32 inv = 0; inv < 2; ++inv) {
+        u32 w = inv ? ~u32(v) : u32(v);
+        for (u32 k = 0; k < 4; ++k)
+            if ((w & ~(255u << (8 * k))) == 0) return vmovi(inv, 2 * k, w >> (8 * k), rd);
+        if ((w & 0xFFFF) == w >> 16)
+            for (u32 k = 0; k < 2; ++k)
+                if ((w & 0xFFFF & ~(255u << (8 * k))) == 0) return vmovi(inv, 8 + 2 * k, (w & 0xFFFF) >> (8 * k), rd);
+        if ((w & 0xFFFF00FF) == 0xFF) return vmovi(inv, 12, w >> 8 & 255, rd);
+        if ((w & 0xFF00FFFF) == 0xFFFF) return vmovi(inv, 13, w >> 16 & 255, rd);
+    }
+    return 0;
+}
+inline u32 vushr_d(u32 rd, u32 rn, u32 s) { return 0x7F000400u | (128 - s) << 16 | rn << 5 | rd; }
+inline u32 vsli_d(u32 rd, u32 rn, u32 s) { return 0x7F005400u | (64 + s) << 16 | rn << 5 | rd; }
+inline u32 vushr_2s(u32 rd, u32 rn, u32 s) { return 0x2F000400u | (64 - s) << 16 | rn << 5 | rd; }
+inline u32 vsli_2s(u32 rd, u32 rn, u32 s) { return 0x2F005400u | (32 + s) << 16 | rn << 5 | rd; }
+inline u32 fabd(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x7EA0D400u | dbl << 22 | rm << 16 | rn << 5 | rd; }
 inline u32 cnt8b(u32 vd, u32 vn) { return 0x0E205800u | vn << 5 | vd; }
 inline u32 addv8b(u32 vd, u32 vn) { return 0x0E31B800u | vn << 5 | vd; }
 
-// ---- ARM64 Advanced SIMD (NEON) 128-bit & widening/narrowing/DotProd encoders ----
-// sz: 0=B(16b), 1=H(8h), 2=S(4s), 3=D(2d)
-inline u32 vadd(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E208400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vsub(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E208400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vmul(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E209C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vmla(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E209400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vmls(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E209400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vand(u32 rd, u32 rn, u32 rm) { return 0x4E201C00u | rm << 16 | rn << 5 | rd; }
-inline u32 vbic(u32 rd, u32 rn, u32 rm) { return 0x4E601C00u | rm << 16 | rn << 5 | rd; }
-inline u32 vorr(u32 rd, u32 rn, u32 rm) { return 0x4EA01C00u | rm << 16 | rn << 5 | rd; }
-inline u32 veor(u32 rd, u32 rn, u32 rm) { return 0x6E201C00u | rm << 16 | rn << 5 | rd; }
-inline u32 vbsl(u32 rd, u32 rn, u32 rm) { return 0x6E601C00u | rm << 16 | rn << 5 | rd; }
-inline u32 vbit(u32 rd, u32 rn, u32 rm) { return 0x6EA01C00u | rm << 16 | rn << 5 | rd; }
-inline u32 vbif(u32 rd, u32 rn, u32 rm) { return 0x6EE01C00u | rm << 16 | rn << 5 | rd; }
-inline u32 vmvn(u32 rd, u32 rn) { return 0x6E205800u | rn << 5 | rd; }
-inline u32 vneg(u32 sz, u32 rd, u32 rn) { return 0x6E20B800u | sz << 22 | rn << 5 | rd; }
-inline u32 vabs(u32 sz, u32 rd, u32 rn) { return 0x4E20B800u | sz << 22 | rn << 5 | rd; }
+inline bool keeps_flags(u32 w) {
+    if ((w & 0x0A000000) == 0x08000000) return true;
+    if ((w & 0x1C000000) == 0x10000000)
+        return !((w & 0x1F000000) == 0x11000000 && w >> 29 & 1) && (w & 0x7F800000) != 0x72000000;
+    if ((w & 0x1F000000) == 0x0A000000) return (w >> 29 & 3) != 3;
+    if ((w & 0x1F000000) == 0x0B000000) return !(w >> 29 & 1);
+    if ((w & 0x1F000000) == 0x1B000000 || (w & 0x3FE00000) == 0x1AC00000) return true;
+    if ((w & 0x0E000000) != 0x0E000000) return false;
+    return (w & 0x5F200000) != 0x1E200000 || !((w >> 10 & 3) == 1 || (w >> 10 & 3) == 3 || (w >> 10 & 15) == 8);
+}
 
-inline u32 vcmeq(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E208C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vcmgt(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E203400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vcmge(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E203C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vcmhi(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E203400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vcmhs(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E203C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-
-inline u32 vsmax(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E206400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vsmin(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E206C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vumax(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E206400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vumin(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E206C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vsqadd(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E200C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vuqadd(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E200C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vsqsub(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E202C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vuqsub(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E202C00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vuhadd(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E200400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vurhadd(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E201400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vuabd(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E207400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-
-inline u32 vshl_imm(u32 sz, u32 rd, u32 rn, u32 amt) {
-    u32 imm = (8u << sz) + amt;
-    return 0x4F005400u | imm << 16 | rn << 5 | rd;
-}
-inline u32 vsshr_imm(u32 sz, u32 rd, u32 rn, u32 amt) {
-    u32 imm = (16u << sz) - amt;
-    return 0x4F000400u | imm << 16 | rn << 5 | rd;
-}
-inline u32 vushr_imm(u32 sz, u32 rd, u32 rn, u32 amt) {
-    u32 imm = (16u << sz) - amt;
-    return 0x6F000400u | imm << 16 | rn << 5 | rd;
-}
-inline u32 vshrn(u32 dst_sz, bool hi, u32 rd, u32 rn, u32 amt) {
-    u32 imm = (16u << dst_sz) - amt;
-    return 0x0F008400u | u32{hi} << 30 | imm << 16 | rn << 5 | rd;
-}
-inline u32 vsshl(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E204400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vushl(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x6E204400u | sz << 22 | rm << 16 | rn << 5 | rd; }
-
-// Widening / narrowing / DotProd
-inline u32 vsxtl(u32 src_sz, bool hi, u32 rd, u32 rn) {
-    return 0x0F00A400u | u32{hi} << 30 | (8u << src_sz) << 16 | rn << 5 | rd;
-}
-inline u32 vuxtl(u32 src_sz, bool hi, u32 rd, u32 rn) {
-    return 0x2F00A400u | u32{hi} << 30 | (8u << src_sz) << 16 | rn << 5 | rd;
-}
-inline u32 vxtn(u32 dst_sz, bool hi, u32 rd, u32 rn) {
-    return 0x0E212800u | u32{hi} << 30 | dst_sz << 22 | rn << 5 | rd;
-}
-inline u32 vsaddw(u32 src_sz, bool hi, u32 rd, u32 rn, u32 rm) {
-    return 0x0E201000u | u32{hi} << 30 | src_sz << 22 | rm << 16 | rn << 5 | rd;
-}
-inline u32 vuaddw(u32 src_sz, bool hi, u32 rd, u32 rn, u32 rm) {
-    return 0x2E201000u | u32{hi} << 30 | src_sz << 22 | rm << 16 | rn << 5 | rd;
-}
-inline u32 vsmull(u32 src_sz, bool hi, u32 rd, u32 rn, u32 rm) {
-    return 0x0E20C000u | u32{hi} << 30 | src_sz << 22 | rm << 16 | rn << 5 | rd;
-}
-inline u32 vumull(u32 src_sz, bool hi, u32 rd, u32 rn, u32 rm) {
-    return 0x2E20C000u | u32{hi} << 30 | src_sz << 22 | rm << 16 | rn << 5 | rd;
-}
-inline u32 vsmlal(u32 src_sz, bool hi, u32 rd, u32 rn, u32 rm) {
-    return 0x0E208000u | u32{hi} << 30 | src_sz << 22 | rm << 16 | rn << 5 | rd;
-}
-inline u32 vumlal(u32 src_sz, bool hi, u32 rd, u32 rn, u32 rm) {
-    return 0x2E208000u | u32{hi} << 30 | src_sz << 22 | rm << 16 | rn << 5 | rd;
-}
-inline u32 vsdot(u32 rd, u32 rn, u32 rm) { return 0x4E809400u | rm << 16 | rn << 5 | rd; }
-inline u32 vudot(u32 rd, u32 rn, u32 rm) { return 0x6E809400u | rm << 16 | rn << 5 | rd; }
-inline u32 vuaddlp(u32 src_sz, u32 rd, u32 rn) { return 0x6E202800u | src_sz << 22 | rn << 5 | rd; }
-inline u32 vsaddlp(u32 src_sz, u32 rd, u32 rn) { return 0x4E202800u | src_sz << 22 | rn << 5 | rd; }
-inline u32 vuadalp(u32 src_sz, u32 rd, u32 rn) { return 0x6E206800u | src_sz << 22 | rn << 5 | rd; }
-
-// Horizontal & pairwise reductions
-inline u32 vaddv(u32 sz, u32 rd, u32 rn) { return 0x4E31B800u | sz << 22 | rn << 5 | rd; }
-inline u32 vsaddlv(u32 sz, u32 rd, u32 rn) { return 0x4E303800u | sz << 22 | rn << 5 | rd; }
-inline u32 vuaddlv(u32 sz, u32 rd, u32 rn) { return 0x6E303800u | sz << 22 | rn << 5 | rd; }
-inline u32 vsmaxv(u32 sz, u32 rd, u32 rn) { return 0x4E30A800u | sz << 22 | rn << 5 | rd; }
-inline u32 vsminv(u32 sz, u32 rd, u32 rn) { return 0x4E31A800u | sz << 22 | rn << 5 | rd; }
-inline u32 vumaxv(u32 sz, u32 rd, u32 rn) { return 0x6E30A800u | sz << 22 | rn << 5 | rd; }
-inline u32 vuminv(u32 sz, u32 rd, u32 rn) { return 0x6E31A800u | sz << 22 | rn << 5 | rd; }
-inline u32 vaddp(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E20BC00u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vaddp_d(u32 rd, u32 rn) { return 0x5EF1B800u | rn << 5 | rd; }
-inline u32 vfaddp_d(u32 rd, u32 rn) { return 0x7E70D800u | rn << 5 | rd; }
-inline u32 vfaddp_s(u32 rd, u32 rn) { return 0x7E30D800u | rn << 5 | rd; }
-inline u32 vfaddp(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x6E20D400u | dbl << 22 | rm << 16 | rn << 5 | rd; }
-
-// Floating-point NEON (dbl: 0=4s, 1=2d)
-inline u32 vfmla(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4E20CC00u | dbl << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vfmls(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4EA0CC00u | dbl << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vfabs(u32 dbl, u32 rd, u32 rn) { return 0x4EA0F800u | dbl << 22 | rn << 5 | rd; }
-inline u32 vfneg(u32 dbl, u32 rd, u32 rn) { return 0x6EA0F800u | dbl << 22 | rn << 5 | rd; }
-inline u32 vfcmeq(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x4E20E400u | dbl << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vfcmge(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x6E20E400u | dbl << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vfcmgt(u32 dbl, u32 rd, u32 rn, u32 rm) { return 0x6EA0E400u | dbl << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vfcvtzs(u32 dbl, u32 rd, u32 rn) { return 0x4EA1B800u | dbl << 22 | rn << 5 | rd; }
-inline u32 vscvtf(u32 dbl, u32 rd, u32 rn) { return 0x4E21D800u | dbl << 22 | rn << 5 | rd; }
-inline u32 vfcvtl(bool hi, u32 rd, u32 rn) { return 0x0E617800u | u32{hi} << 30 | rn << 5 | rd; }
-inline u32 vfcvtn(bool hi, u32 rd, u32 rn) { return 0x0E616800u | u32{hi} << 30 | rn << 5 | rd; }
-
-// Dup / insert / extract / permute / table lookup / ld1 / st1
-inline u32 vdup_gpr(u32 sz, u32 rd, u32 rn) { return 0x4E000C00u | (1u << sz) << 16 | rn << 5 | rd; }
-inline u32 vdup_lane(u32 sz, u32 rd, u32 rn, u32 idx) {
-    u32 imm5 = (idx << (sz + 1)) | (1u << sz);
-    return 0x4E000400u | imm5 << 16 | rn << 5 | rd;
-}
-inline u32 vins_gpr(u32 sz, u32 rd, u32 idx, u32 rn) {
-    u32 imm5 = (idx << (sz + 1)) | (1u << sz);
-    return 0x4E001C00u | imm5 << 16 | rn << 5 | rd;
-}
-inline u32 vins_lane(u32 sz, u32 rd, u32 dst_idx, u32 rn, u32 src_idx) {
-    u32 imm5 = (dst_idx << (sz + 1)) | (1u << sz);
-    u32 imm4 = src_idx << sz;
-    return 0x6E000400u | imm5 << 16 | imm4 << 11 | rn << 5 | rd;
-}
-inline u32 vumov(u32 sz, u32 rd, u32 rn, u32 idx) {
-    u32 imm5 = (idx << (sz + 1)) | (1u << sz);
-    return (sz == 3 ? 0x4E003C00u : 0x0E003C00u) | imm5 << 16 | rn << 5 | rd;
-}
-inline u32 vsmov(u32 sf, u32 sz, u32 rd, u32 rn, u32 idx) {
-    u32 imm5 = (idx << (sz + 1)) | (1u << sz);
-    return (sf ? 0x4E002C00u : 0x0E002C00u) | imm5 << 16 | rn << 5 | rd;
-}
-inline u32 vext(u32 rd, u32 rn, u32 rm, u32 imm4) {
-    return 0x6E000000u | rm << 16 | (imm4 & 15u) << 11 | rn << 5 | rd;
-}
-inline u32 vrev64(u32 sz, u32 rd, u32 rn) { return 0x4E200800u | sz << 22 | rn << 5 | rd; }
-inline u32 vrev32(u32 sz, u32 rd, u32 rn) { return 0x6E200800u | sz << 22 | rn << 5 | rd; }
-inline u32 vrev16(u32 rd, u32 rn) { return 0x4E201800u | rn << 5 | rd; }
-inline u32 vuzp1(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E001800u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vtrn1(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E002800u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vzip1(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E003800u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vuzp2(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E005800u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vtrn2(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E006800u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vzip2(u32 sz, u32 rd, u32 rn, u32 rm) { return 0x4E007800u | sz << 22 | rm << 16 | rn << 5 | rd; }
-inline u32 vtbl1(u32 rd, u32 rn, u32 rm) { return 0x4E000000u | rm << 16 | rn << 5 | rd; }
-inline u32 vld1(u32 sz, u32 rt, u32 rn) { return 0x4C407000u | sz << 10 | rn << 5 | rt; }
-inline u32 vst1(u32 sz, u32 rt, u32 rn) { return 0x4C007000u | sz << 10 | rn << 5 | rt; }
+inline bool selects(u32 w) { return (w & 0x1FE00000) == 0x1A800000 || (w & 0x5F200C00) == 0x1E200C00; }
 
 struct A64Asm {
-    Vec<u8> code;
-    [[nodiscard]] usize pos() const { return code.size(); }
-    void ins(u32 w) {
-        for (int k = 0; k < 4; ++k) code.push_back(u8(w >> (8 * k)));
+    static_assert(std::endian::native == std::endian::little, "the linker writes the words' host bytes");
+    Vec<u32> code;
+    [[nodiscard]] usize pos() const { return code.size() * 4; }
+    void ins(u32 w) { code.push_back(w); }
+    void set(usize p, u32 w) { code[p / 4] = w; }
+    [[nodiscard]] u32 at(usize p) const { return code[p / 4]; }
+    [[nodiscard]] bool flags_kept(usize from, bool readers = true) const {
+        if (from > pos() || pos() - from > 64) return false;
+        for (usize p = from; p < pos(); p += 4)
+            if (!keeps_flags(at(p)) && !(readers && selects(at(p)))) return false;
+        return true;
     }
-    static_assert(std::endian::native == std::endian::little, "set() stores the word's host bytes");
-    void set(usize p, u32 w) { std::memcpy(&code[p], &w, 4); }
     void mov_imm(u32 sf, u32 rd, u64 v) {
+        if (!(v >> 32)) sf = 0;
         u32 n = sf ? 4 : 2;
         if (!sf) v &= 0xFFFFFFFFu;
         u64 all = sf ? ~u64{0} : 0xFFFFFFFFu;
@@ -442,6 +359,10 @@ struct A64Asm {
         }
         if (zeros < int(n) - 1 && ones < int(n) - 1)
             if (i32 m = bitmask_imm(v, sf); m >= 0) return ins(logic_imm(Logic::Orr, sf, rd, 31, u32(m)));
+        for (u32 k = 0; sf && zeros < 2 && ones < 2 && k < 4; ++k) {
+            u64 near = (v & ~(u64{0xFFFF} << (16 * k))) | (v >> (16 * (k ^ 2)) & 0xFFFF) << (16 * k);
+            if (i32 m = bitmask_imm(near, 1); m >= 0) return ins(logic_imm(Logic::Orr, 1, rd, 31, u32(m))), ins(movk(1, rd, v >> (16 * k) & 0xFFFF, k));
+        }
         bool inv = ones > zeros;
         u64 base = inv ? all : 0;
         bool first = true;

@@ -140,7 +140,6 @@ class ExtFolder {
                 return 0;
             case Op::Copy: return c(0);
             case Op::VOp: {
-                if constexpr (!target_has_x86_vector_ops) return 0;
                 int lanes = x86_vop_mask_lanes(i->imm);
                 return lanes && lanes < 64 ? F & ~((1ull << lanes) - 1) : 0;
             }
@@ -964,16 +963,8 @@ bool drop_undemanded_extensions(Function& f) {
             case Op::And:
                 if (u->ops[1 - j]->is_const()) return d & u64(u->ops[1 - j]->imm) & F;
                 return d & F;
-            case Op::Or:
-            case Op::Xor:
-            case Op::Not:
-            case Op::Copy:
-            case Op::Phi:
-            case Op::Trunc: return d & F;
-            case Op::Add:
-            case Op::Sub:
-            case Op::Mul:
-            case Op::Neg: return below(d) & F;
+            case Op::Or: case Op::Xor: case Op::Not: case Op::Copy: case Op::Phi: case Op::Trunc: return d & F;
+            case Op::Add: case Op::Sub: case Op::Mul: case Op::Neg: return below(d) & F;
             case Op::ZExt8: return d & 0xff;
             case Op::ZExt16: return d & 0xffff;
             case Op::ZExt: return d & 0xffffffffull;

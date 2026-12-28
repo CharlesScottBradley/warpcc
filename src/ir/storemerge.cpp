@@ -203,7 +203,7 @@ bool merge_zero_stores(Function& f, bool avx2) {
                 if (run.empty()) first = j;
                 run.push_back({bs, off, i});
             }
-            bool reuse = zb && !run.empty() && (target_has_x86_vector_ops || target_is_a64);
+            bool reuse = zb && !run.empty() && target_has_x86_vector_ops;
             if (reuse) {
                 for (; !call_after_zb && scanned < first; ++scanned) call_after_zb = v[scanned]->op == Op::Call;
                 reuse = !call_after_zb;

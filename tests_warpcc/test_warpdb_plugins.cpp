@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Charles Scott Bradley
 //
 // End-to-end verification suite for warpcc FTLC plugins:
-// - 7 registered plugins (--plugins) and --emit-vscode grammar generation
+// - 10 registered plugins (--plugins) and --emit-vscode grammar generation
 // - Built-in re (compile-time DFA + ReDoS linear-time proof), json/csv/toml, sql
 // - warpdb_schema (__import(".../table.meta.json") + wsql compile-time validation)
 // - warpdb ([[warpdb::udf]] AST capability gate: positive + 20 adversarial vectors)
@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     fs::create_directories(tmp);
     fs::path log = tmp / "cmd.log";
 
-    // 1. Verify --plugins lists all 7 expected plugins.
+    // 1. Verify --plugins lists all 10 expected plugins.
     {
         std::string out;
         int rc = run_capture(cc + " --plugins", log, out);
@@ -55,14 +55,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "FAIL: --plugins exited %d: %s\n", rc, out.c_str());
             return 1;
         }
-        const char* want[] = {"csv", "json", "re", "sql", "toml", "warpdb", "warpdb_schema"};
+        const char* want[] = {"csv", "json", "layout", "re", "si", "soa", "sql", "toml", "warpdb", "warpdb_schema"};
         for (const char* w : want) {
             if (out.find(w) == std::string::npos) {
                 std::fprintf(stderr, "FAIL: --plugins missing '%s'\n%s\n", w, out.c_str());
                 return 1;
             }
         }
-        std::printf("[PASS] --plugins lists all 7 plugins\n");
+        std::printf("[PASS] --plugins lists all 10 plugins\n");
     }
 
     // 2. Verify --emit-vscode writes package.json + SQL grammar for wsql.

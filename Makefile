@@ -1,8 +1,8 @@
 # MIT License, see LICENSE
 # Copyright (c) 2026 Charles Scott Bradley
-# Unified C++23 build & verification Makefile for warpcc (MIT fork of rysana-os/ftlc 0.4.28).
+# Unified C++23 build & verification Makefile for warpcc (MIT fork of rysana-os/ftlc 0.5.0).
 
-FTLC_BASE_TAG ?= 0.4.28
+FTLC_BASE_TAG ?= 0.5.0
 HOST_OS       := $(shell uname -s)
 HOST_ARCH     := $(shell uname -m)
 
@@ -37,6 +37,21 @@ host: bootstrap mkembed
 	$(BOOTSTRAP) $(TOOL_FLAGS) $(PLUG_FLAGS) $(HOST_DEFS) -Isrc -Ibuild/gen/$(HOST_TARGET) src/tools/mkimage.cpp -o build/mkimage-$(HOST_TARGET)
 	./build/mkimage-$(HOST_TARGET) build/gen/$(HOST_TARGET)/libimage.bin build/gen/$(HOST_TARGET)/libimage_embed.cpp
 	$(BOOTSTRAP) $(FLAGS) $(PLUG_FLAGS) $(HOST_DEFS) -Isrc -Ibuild/gen/$(HOST_TARGET) src/unity.cpp -o build/warpcc
+	@if [ "$(HOST_TARGET)" = "x64-linux" ] && [ -d src/tools/train ]; then \
+		digest=$$(cut -d '"' -f 2 build/gen/$(HOST_TARGET)/ftlc_src_digest.h); \
+		if ! grep -q "rtmemo_digest\[\] = \"$$digest\"" build/gen/$(HOST_TARGET)/rtmemo.inc 2>/dev/null; then \
+			rm -rf build/rtmemo && mkdir -p build/rtmemo && n=0; \
+			for f in src/tools/train/*.c src/tools/train/*.cpp; do \
+				for o in -O0 -O3; do \
+					n=$$((n + 1)) && mkdir -p "build/rtmemo/$$n"; \
+					(cd build/rtmemo && FTLC_RTMEMO_RECORD="$$PWD/$$n" FTLC_NOCACHE=1 "$(CURDIR)/build/warpcc" $$o "$(CURDIR)/$$f" -o /dev/null); \
+				done; \
+			done; \
+			./build/mkembed --rtmemo build/rtmemo build/gen/$(HOST_TARGET); \
+		fi; \
+		memo="-DFTLC_RTMEMO_IMAGE=$$(sha256sum build/gen/$(HOST_TARGET)/rtmemo.inc | cut -c1-64)"; \
+		./build/warpcc $(FLAGS) $$memo $(PLUG_FLAGS) $(HOST_DEFS) -Isrc -Ibuild/gen/$(HOST_TARGET) src/unity.cpp -o build/warpcc; \
+	fi
 
 all: macos linux-a64 linux-x64
 

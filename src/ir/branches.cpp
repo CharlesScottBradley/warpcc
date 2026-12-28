@@ -103,6 +103,7 @@ bool thread_constant_branches(Function& f) {
             usize it_b = pred_index(target, b);
             for (Inst* i : target->insts)
                 if (i->op == Op::Phi) add_operand(i, mapped(i->ops[it_b])), extra_uses.push_back({i->ops.back(), i});
+            leave_count(f, p, b, int(target == b->succs[1]));
             target->preds.push_back(p);
             remove_pred(b, p);
             p->succs.replace(b, target);
@@ -283,6 +284,7 @@ bool duplicate_small_joins(Function& f) {
             if (c) {
                 Block* cc = f.new_block();
                 cc->cold = c->cold, cc->hint_cold = c->hint_cold, cc->in_handler = c->in_handler;
+                if (j->count) cc->count = to_count(f64(c->count) * min(f64(p->count) / f64(j->count), 1.0));
                 clone_into(cc, c);
                 p->succs.replace(c, cc);
                 cc->preds.push_back(p);
@@ -421,8 +423,14 @@ bool fold_dominated_branches(Function& f, bool null_facts, bool* signs) {
         }
         return meet.decide(cop, kv, w);
     };
+    auto refers = [&](const Inst* x) {
+        return x->op == Op::Arg && usize(x->imm) < f.deref_params.size() && f.deref_params[x->imm];
+    };
     auto compare_value = [&](const Inst* c) -> int {
         if (known.has(c) && known[c] >= 0) return known[c];
+        if (null_facts && !f.deref_params.empty() && (c->op == Op::Eq || c->op == Op::Ne) && c->ops.size() == 2
+            && c->ops[1]->is_const(0) && refers(c->ops[0]))
+            return c->op == Op::Ne;
         if (!nonnull_list.empty() && (c->op == Op::Eq || c->op == Op::Ne) && c->ops.size() == 2) {
             const Inst* x = c->ops[1]->is_const() ? c->ops[0] : c->ops[1];
             const Inst* z = c->ops[1]->is_const() ? c->ops[1] : c->ops[0];
@@ -649,8 +657,7 @@ bool fold_dominated_branches(Function& f, bool null_facts, bool* signs) {
                 changed = true;
             }
         }
-        if (fr.child < fr.b->dom_children.size()) {
-            Block* c = fr.b->dom_children[fr.child++];
+        if (Block* c = fr.b->next_dom_child(fr.child)) {
             st.push_back({c, 0, nullptr});
             continue;
         }
@@ -702,7 +709,9 @@ bool thread_phi_branches(Function& f) {
             if (!qt || qt->op != Op::Br || q->rpo >= b->rpo || q == t || q == e) continue;
             Inst* v = p->ops[k];
             if (v == p) continue;
+            leave_count(f, q, b, -1);
             set_form(qt, Op::CondBr, {v});
+            if (f.profiled) set_taken_share(qt, taken_share(br));
             q->succs = {t, e};
             for (Block* s : {t, e}) {
                 usize ks = s == t ? kt : ke;
@@ -761,30 +770,9 @@ void split_branch_compares(Function& f, Vec<u32>& uses) {
     if (any) eliminate_dead_code(f, uses);
 }
 
-#ifdef FTL_ARCH_A64
-static int a64_ccmp_chain_depth(const Inst* a, const Block* b, const Vec<u32>& uses, int depth = 0) {
-    if (!a || (a->op != Op::And && a->op != Op::Or) || a->ty != Ty::I32 || a->block != b || a->ops[0] == a->ops[1]
-        || depth > 4)
-        return 0;
-    auto alone = [&](const Inst* o) {
-        return o->block == b && usize(o->id) < uses.size() && uses[o->id] == 1;
-    };
-    Inst* l = a->ops[0];
-    Inst* r = a->ops[1];
-    if (!is_int_compare(r->op) && is_int_compare(l->op)) swap(l, r);
-    if (!alone(l) || !alone(r) || !is_int_compare(r->op) || is_vec_ty(r->ops[0]->ty)) return 0;
-    if (is_compare(l->op)) {
-        if (is_vec_ty(l->ops[0]->ty)) return 0;
-        return 1;
-    }
-    int ld = a64_ccmp_chain_depth(l, b, uses, depth + 1);
-    return ld > 0 ? ld + 1 : 0;
-}
-#endif
-
 void split_branch_conjunctions(Function& f, const Vec<u32>& uses) {
     auto single = [&](Inst* x, Block* b) {
-        return x->block == b && usize(x->id) < uses.size() && uses[x->id] == 1 && x->ty == Ty::I32
+        return x->block == b && uses[x->id] == 1 && x->ty == Ty::I32
             && (is_compare(x->op) || x->op == Op::And || x->op == Op::Or);
     };
     for (usize bi = 0; bi < f.blocks.size(); ++bi) {
@@ -793,12 +781,6 @@ void split_branch_conjunctions(Function& f, const Vec<u32>& uses) {
         if (!br || br->op != Op::CondBr || b->succs.size() != 2 || b->succs[0] == b->succs[1]) continue;
         Inst* c = br->ops[0];
         if ((c->op != Op::And && c->op != Op::Or) || !single(c, b) || c->ops[0] == c->ops[1]) continue;
-#ifdef FTL_ARCH_A64
-        if constexpr (target_has_ccmp) {
-            int d = a64_ccmp_chain_depth(c, b, uses);
-            if (d > 0 && d <= 4) continue;
-        }
-#endif
         Inst* c1 = c->ops[0];
         Inst* c2 = c->ops[1];
         if (!single(c1, b) || !single(c2, b) || !is_compare(c2->op)) continue;
@@ -815,6 +797,11 @@ void split_branch_conjunctions(Function& f, const Vec<u32>& uses) {
         b->set_insts(std::move(keep));
         Inst* br2 = f.new_inst(Op::CondBr, Ty::None);
         br2->ops = {c2};
+        if (f32 e = taken_share(br); e >= 0) {
+            f32 x = is_and ? std::sqrt(e) : 1 - std::sqrt(1 - e);
+            set_taken_share(br, x), set_taken_share(br2, x);
+            b2->count = to_count(f64(b->count) * (is_and ? x : 1 - x) + 0.5);
+        }
         b2->append(c2);
         b2->append(br2);
         set_operand(br, 0, c1);
@@ -830,248 +817,6 @@ void split_branch_conjunctions(Function& f, const Vec<u32>& uses) {
         --bi;
     }
 }
-
-#ifdef FTL_ARCH_A64
-bool combine_ccmp_branches(Function& f) {
-    auto safe_speculate_op = [](const Inst* i) {
-        if (is_vec_ty(i->ty)) return false;
-        if (is_int_compare(i->op)) return !is_vec_ty(i->ops[0]->ty);
-        switch (i->op) {
-            case Op::Const: case Op::Copy: case Op::Add: case Op::Sub:
-            case Op::And: case Op::Or: case Op::Xor:
-            case Op::Shl: case Op::Shr: case Op::Sar:
-            case Op::Neg: case Op::Not:
-            case Op::Trunc: case Op::SExt: case Op::ZExt:
-            case Op::SExt8: case Op::ZExt8: case Op::SExt16: case Op::ZExt16:
-                return true;
-            default:
-                return false;
-        }
-    };
-    Vec<u32> uses;
-    count_operand_uses(f, uses);
-    bool changed = false;
-    for (usize bi = 0; bi < f.blocks.size(); ++bi) {
-        Block* b1 = f.blocks[bi];
-        if (b1->insts.empty() || b1->succs.size() != 2 || b1->succs[0] == b1->succs[1]) continue;
-        Inst* t1 = b1->terminator();
-        if (!t1 || t1->op != Op::CondBr) continue;
-        for (int side = 0; side < 2; ++side) {
-            Inst* c1 = t1->ops[0];
-            if (c1->ty != Ty::I32 || c1->block != b1 || usize(c1->id) >= uses.size() || uses[c1->id] != 1) break;
-            int d1 = 0;
-            if (is_compare(c1->op)) {
-                if (is_vec_ty(c1->ops[0]->ty)) break;
-                d1 = 0;
-            } else {
-                d1 = a64_ccmp_chain_depth(c1, b1, uses);
-                if (d1 <= 0 || d1 >= 4) break;
-            }
-            Block* b2 = b1->succs[side];
-            Block* shared = b1->succs[1 - side];
-            if (b2 == b1 || b2 == shared || b2->preds.size() != 1 || b2->preds[0] != b1 || b2->succs.size() != 2
-                || b2->succs[0] == b2->succs[1] || b2->insts.empty() || b2->insts[0]->op == Op::Phi)
-                continue;
-            Inst* t2 = b2->terminator();
-            if (!t2 || t2->op != Op::CondBr) continue;
-            Inst* c2 = t2->ops[0];
-            if (!is_int_compare(c2->op) || c2->ty != Ty::I32 || is_vec_ty(c2->ops[0]->ty)
-                || c2->block != b2 || usize(c2->id) >= uses.size() || uses[c2->id] != 1)
-                continue;
-            int shared_idx = side == 0 ? 1 : 0;
-            Block* next = nullptr;
-            bool flip_c2 = false;
-            if (b2->succs[shared_idx] == shared) {
-                next = b2->succs[1 - shared_idx];
-                flip_c2 = false;
-            } else if (b2->succs[1 - shared_idx] == shared) {
-                next = b2->succs[shared_idx];
-                flip_c2 = true;
-            } else {
-                continue;
-            }
-            if (next == shared || next == b1 || next == b2 || pred_index(next, b1) != SIZE_MAX) continue;
-            usize non_const = 0;
-            bool ok = true;
-            for (Inst* i : b2->insts) {
-                if (i == t2) continue;
-                if (!safe_speculate_op(i)) {
-                    ok = false;
-                    break;
-                }
-                if (i->op != Op::Const) ++non_const;
-            }
-            if (!ok || non_const > 4) continue;
-            usize kb1 = pred_index(shared, b1);
-            usize kb2 = pred_index(shared, b2);
-            for (Inst* phi : shared->phis())
-                if (phi->ops[kb1] != phi->ops[kb2]) {
-                    ok = false;
-                    break;
-                }
-            if (!ok) continue;
-            if (flip_c2) c2->set_op(inverted_compare(c2->op));
-            for (Inst* i : b2->insts) {
-                if (i == t2) continue;
-                i->drop_ub_flags();
-                b1->insert_before_terminator(i);
-            }
-            Op comb_op = side == 0 ? Op::And : Op::Or;
-            Inst* comb = IRBuilder(f).before_terminator(b1).make(comb_op, Ty::I32, {c1, c2});
-            set_operand(t1, 0, comb);
-            if (usize(comb->id) >= uses.size()) uses.resize(usize(f.next_id), 0);
-            uses[comb->id] = 1;
-            b1->succs.set(side, next);
-            next->preds.replace(b2, b1);
-            remove_pred(shared, b2);
-            b2->truncate(0);
-            b2->preds.clear();
-            b2->succs.clear();
-            changed = true;
-            side = -1;
-        }
-    }
-    if (changed) remove_unreachable(f);
-    return changed;
-}
-
-bool fold_range_compares(Function& f) {
-    Vec<u32> uses;
-    Vec<Inst*> single_user;
-    count_operand_uses(f, uses, single_user);
-    auto extract_bound = [](const Inst* c, bool is_or, Inst*& x, bool& is_signed, bool& is_lower, i64& sbound,
-                            u64& ubound) -> bool {
-        if (!is_int_compare(c->op) || c->op == Op::Eq || c->op == Op::Ne || c->ops.size() != 2) return false;
-        Inst* lhs = c->ops[0];
-        Inst* rhs = c->ops[1];
-        Op op = c->op;
-        if (lhs->is_const() && !rhs->is_const()) {
-            swap(lhs, rhs);
-            op = mirrored_compare(op);
-        }
-        if (lhs->is_const() || !rhs->is_const() || (lhs->ty != Ty::I32 && lhs->ty != Ty::I64)) return false;
-        if (is_or) op = inverted_compare(op);
-        x = lhs;
-        bool i32ty = lhs->ty == Ty::I32;
-        if (op == Op::Slt || op == Op::Sle || op == Op::Sgt || op == Op::Sge) {
-            is_signed = true;
-            i64 smin = i32ty ? INT32_MIN : INT64_MIN;
-            i64 smax = i32ty ? INT32_MAX : INT64_MAX;
-            i64 k = i32ty ? i64(i32(rhs->imm)) : rhs->imm;
-            if (op == Op::Sge) { is_lower = true; sbound = k; return true; }
-            if (op == Op::Sgt) { if (k == smax) return false; is_lower = true; sbound = k + 1; return true; }
-            if (op == Op::Sle) { is_lower = false; sbound = k; return true; }
-            if (op == Op::Slt) { if (k == smin) return false; is_lower = false; sbound = k - 1; return true; }
-            return false;
-        }
-        if (op == Op::Ult || op == Op::Ule || op == Op::Ugt || op == Op::Uge) {
-            is_signed = false;
-            u64 mask = i32ty ? 0xFFFFFFFFull : ~0ull;
-            u64 u = u64(rhs->imm) & mask;
-            if (op == Op::Uge) { is_lower = true; ubound = u; return true; }
-            if (op == Op::Ugt) { if (u == mask) return false; is_lower = true; ubound = u + 1; return true; }
-            if (op == Op::Ule) { is_lower = false; ubound = u; return true; }
-            if (op == Op::Ult) { if (u == 0) return false; is_lower = false; ubound = u - 1; return true; }
-            return false;
-        }
-        return false;
-    };
-    bool changed = false;
-    for (Block* b : f.blocks) {
-        for (usize k = 0; k < b->insts.size(); ++k) {
-            Inst* root = b->insts[k];
-            if ((root->op != Op::And && root->op != Op::Or) || root->ty != Ty::I32) continue;
-            // Only process roots of same-op single-use trees in block b.
-            if (usize(root->id) < uses.size() && uses[root->id] == 1) {
-                Inst* parent = single_user[root->id];
-                if (parent && parent->block == b && parent->op == root->op && parent->ty == Ty::I32) continue;
-            }
-            Op rop = root->op;
-            bool is_or = rop == Op::Or;
-            Vec<Inst*> leaves;
-            Vec<Inst*> stack{root->ops[1], root->ops[0]};
-            while (!stack.empty() && leaves.size() < 16) {
-                Inst* cur = stack.back();
-                stack.pop_back();
-                if (cur->op == rop && cur->block == b && cur->ty == Ty::I32 && usize(cur->id) < uses.size()
-                    && uses[cur->id] == 1 && leaves.size() + stack.size() + 2 <= 16) {
-                    stack.push_back(cur->ops[1]);
-                    stack.push_back(cur->ops[0]);
-                } else {
-                    leaves.push_back(cur);
-                }
-            }
-            if (!stack.empty() || leaves.size() < 2) continue;
-            bool folded_any = false;
-            usize pos = k;
-            auto ib = IRBuilder(f).at(b, pos);
-            for (usize a = 0; a < leaves.size(); ++a) {
-                Inst* xa = nullptr;
-                bool sa = false, la = false;
-                i64 sba = 0;
-                u64 uba = 0;
-                if (!extract_bound(leaves[a], is_or, xa, sa, la, sba, uba)) continue;
-                for (usize j = a + 1; j < leaves.size(); ++j) {
-                    Inst* xb = nullptr;
-                    bool sb = false, lb = false;
-                    i64 sbb = 0;
-                    u64 ubb = 0;
-                    if (!extract_bound(leaves[j], is_or, xb, sb, lb, sbb, ubb)) continue;
-                    if (xa != xb || sa != sb || la == lb) continue;
-                    Ty xt = xa->ty;
-                    bool i32ty = xt == Ty::I32;
-                    u64 mask = i32ty ? 0xFFFFFFFFull : ~0ull;
-                    u64 u_lo = 0, u_hi = 0;
-                    if (sa) {
-                        i64 lo = la ? sba : sbb;
-                        i64 hi = la ? sbb : sba;
-                        if (lo > hi) continue;
-                        u_lo = u64(lo) & mask;
-                        u_hi = u64(hi) & mask;
-                    } else {
-                        u_lo = la ? uba : ubb;
-                        u_hi = la ? ubb : uba;
-                        if (u_lo > u_hi) continue;
-                    }
-                    u64 span = (u_hi - u_lo) & mask;
-                    if (span == mask) continue;
-                    auto mk_const = [&](u64 val) {
-                        return ib.constant(xt, i32ty ? i64(i32(val)) : i64(val));
-                    };
-                    Inst* cmp = nullptr;
-                    if (span == 0) {
-                        cmp = ib.make(is_or ? Op::Ne : Op::Eq, Ty::I32, {xa, mk_const(u_lo)});
-                    } else {
-                        Inst* base = u_lo == 0 ? xa : ib.make(Op::Sub, xt, {xa, mk_const(u_lo)});
-                        cmp = ib.make(is_or ? Op::Ugt : Op::Ule, Ty::I32, {base, mk_const(span)});
-                    }
-                    leaves[a] = cmp;
-                    leaves.erase(leaves.begin() + j);
-                    folded_any = true;
-                    break;
-                }
-            }
-            if (!folded_any) continue;
-            if (leaves.size() == 1) {
-                Inst* rep = leaves[0];
-                root->set_op(rep->op);
-                set_operands(root, rep->ops);
-                b->erase_at(b->index_of(rep));
-                kill(rep);
-            } else {
-                Inst* acc = leaves[0];
-                for (usize li = 1; li + 1 < leaves.size(); ++li)
-                    acc = ib.make(rop, Ty::I32, {acc, leaves[li]});
-                set_operands(root, {acc, leaves.back()});
-            }
-            k = b->index_of(root);
-            changed = true;
-        }
-    }
-    if (changed) eliminate_dead_code(f);
-    return changed;
-}
-#endif
 
 static bool entered_from(const Block* s, const Block* b) {
     if (s == b) return false;
@@ -1417,7 +1162,8 @@ void sink_single_uses(Function& f) {
     auto n = usize(f.next_id);
     Vec<u32> uses(n, 0);
     Vec<Inst*> user(n, nullptr);
-    Vec<u8> outside(n, 0);
+    Vec<u8> outside(n, 0), pinned(n, 0);
+    Vec<u64> key(n, 0);
     for (Block* b : f.blocks)
         for (Inst* i : b->insts)
             for (Inst* o : i->ops) {
@@ -1425,8 +1171,6 @@ void sink_single_uses(Function& f) {
                 user[o->id] = i;
                 if (o->block != b || i->op == Op::Phi) outside[o->id] = 1;
             }
-    Vec<u64> key(n, 0);
-    Vec<u8> pinned(n, 0);
     for (Block* b : f.blocks) {
         const Vec<Inst*>& v = b->insts;
         bool moved = false;

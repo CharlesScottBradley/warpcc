@@ -69,7 +69,8 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
         }
         if (r.kind == RelocKind::Abs32 || r.kind == RelocKind::Rel32 || r.kind == RelocKind::TpOff32
             || r.kind == RelocKind::A64MovAbs32 || r.kind == RelocKind::A64MovTpOff32
-            || r.kind == RelocKind::A64AdrPage21 || r.kind == RelocKind::A64Lo12) {
+            || r.kind == RelocKind::A64AdrPage21 || r.kind == RelocKind::A64Lo12
+            || r.kind == RelocKind::ImageOff32 || r.kind == RelocKind::A64TpSub12) {
             mark_live(r.is_string, r.index);
         }
     }
@@ -593,6 +594,33 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
                 patch32(r.at, u32(addr));
                 break;
             }
+            case RelocKind::A64TpSub12: {
+                u64 below = tcb_addr - glob_addr[r.index];
+                u32 w, before;
+                std::memcpy(&w, img.code + r.at, 4);
+                std::memcpy(&before, img.code + r.at - 4, 4);
+                bool high = w >> 22 & 1;
+                if (below >> (high || before >> 22 == 0xD1400000u >> 22 ? 24 : 12))
+                    fatal("internal: thread-local data out of range");
+                if (u32 nop = 0xD503201Fu; high && below < 4096) std::memcpy(img.code + r.at, &nop, 4);
+                else patch_or(r.at, u32(high ? below >> 12 : below & 0xFFF) << 10);
+                break;
+            }
+            case RelocKind::ImageOff32:
+                patch_i32(r.at, i64((r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend) - image_base),
+                          "static data");
+                break;
+            case RelocKind::FuncTable64: {
+                if (r.func->text_pos < 0) fatal("internal: table entry of unemitted function '{}'", r.func->name);
+                i64 v = r.func->text_pos - r.addend;
+                std::memcpy(img.code + r.at, &v, 8);
+                break;
+            }
+            case RelocKind::TableRel32:
+                patch_i32(r.at, r.func->table_pos - i64(r.at + 4), "text");
+                break;
+            case RelocKind::ImageMark:
+                fatal("internal: static-pie ImageMark relocation in dynamic ELF");
         }
     }
 
