@@ -353,7 +353,62 @@ long __ftl_sysret(long r) {
   if (r < 0 && r > -4096) { errno = (int)-r; return -1; }
   return r;
 }
+#if !defined(__ftl_host_os__) && !defined(__wasm__)
+static int __ftl_env_init_mu;
+static int __ftl_env_init_done;
+static void __ftl_linux_load_environ(void) {
+  if (__FTL_LOAD4(&__ftl_env_init_done)) return;
+  __ftl_mutex_lock(&__ftl_env_init_mu);
+  if (!__ftl_env_init_done && !environ) {
+    long fd = __builtin_syscall(__FTL_NR_openat, -100, (long)"/proc/self/environ", 02000000, 0);
+    if (fd >= 0) {
+      long cap = 4096, len = 0;
+      char* buf = (char*)malloc((unsigned long)cap);
+      if (buf) {
+        for (;;) {
+          if (len + 1024 > cap) {
+            if (cap >= (1 << 20)) break;
+            long ncap = cap * 2;
+            char* nb = (char*)realloc(buf, (unsigned long)ncap);
+            if (!nb) break;
+            buf = nb, cap = ncap;
+          }
+          long r = __builtin_syscall(__FTL_NR_read, fd, (long)(buf + len), cap - len - 1);
+          if (r <= 0) break;
+          len += r;
+        }
+        buf[len] = 0;
+        long cnt = 0;
+        for (long i = 0; i < len; ) {
+          if (buf[i]) cnt++;
+          while (i < len && buf[i]) i++;
+          i++;
+        }
+        char** vec = (char**)malloc((unsigned long)(cnt + 1) * sizeof(char*));
+        if (vec) {
+          long k = 0;
+          for (long i = 0; i < len; ) {
+            if (buf[i]) vec[k++] = buf + i;
+            while (i < len && buf[i]) i++;
+            i++;
+          }
+          vec[k] = 0;
+          environ = vec;
+        } else {
+          free(buf);
+        }
+      }
+      __builtin_syscall(__FTL_NR_close, fd);
+    }
+  }
+  __FTL_STORE4(&__ftl_env_init_done, 1);
+  __ftl_mutex_unlock(&__ftl_env_init_mu);
+}
+#endif
 char* getenv(const char* name) {
+#if !defined(__ftl_host_os__) && !defined(__wasm__)
+  if (!environ) __ftl_linux_load_environ();
+#endif
   long nl = strlen(name);
   for (char** e = environ; e && *e; e++)
     if (**e == *name && strncmp(*e, name, nl) == 0 && (*e)[nl] == '=') return *e + nl + 1;

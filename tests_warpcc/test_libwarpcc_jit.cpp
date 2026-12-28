@@ -10,11 +10,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <numeric>
+#include <pthread.h>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
@@ -575,6 +577,256 @@ extern "C" void q01_kernel(
         char buf[160];
         std::snprintf(buf, sizeof(buf), "median=%.2f ms (50k rows + 4-group agg, blob=%zu B)", med_q, blob_bytes);
         check(exact_ok && med_q > 0.0 && med_q < budget_ms, "realistic_analytical_kernel_cold_latency", buf);
+    }
+
+    // 11. Wave 1 Hardening & Red-Team Regressions (WCC-P0-1..7, WCC-P1-1..8, WCC-P1-12)
+    {
+        // (a) SIGPIPE disposition must NOT be clobbered by warpcc_jit_create (WCC-P1-4)
+        auto prev_sigpipe = std::signal(SIGPIPE, SIG_DFL);
+        WarpccJitOpts sopts{};
+        warpcc_jit_opts_init(&sopts);
+        sopts.warpcc_bin = warpcc_bin;
+        WarpccJitCtx* sctx = warpcc_jit_create(&sopts, nullptr);
+        auto after_sigpipe = std::signal(SIGPIPE, prev_sigpipe);
+        check(sctx != nullptr && after_sigpipe == SIG_DFL, "sigpipe_not_clobbered");
+        if (sctx) warpcc_jit_destroy(sctx);
+
+        // (b) Multi-threaded host calls into BOTH single-threaded & std::thread JIT modules (WCC-P0-1)
+        const char* mt_src = R"CPP(
+#include <cstdint>
+#include <thread>
+#include <vector>
+static thread_local int64_t tl_acc = 100;
+extern "C" int64_t mt_vec_tls(int64_t tid, int64_t iters) {
+    tl_acc = tid * 1000;
+    int64_t sum = 0;
+    for (int64_t k = 0; k < iters; ++k) {
+        std::vector<int64_t> v(64, tid + k);
+        tl_acc += v[static_cast<size_t>(k & 63)];
+        sum += v[0];
+    }
+    return tl_acc + sum;
+}
+extern "C" int64_t mt_with_inner_thread(int64_t x) {
+    int64_t r = 0;
+    std::thread th([&]() { r = x * 7 + 3; });
+    th.join();
+    return r;
+}
+)CPP";
+        WarpccJitMod* mtm = must_compile_load(ctx, mt_src);
+        check(mtm != nullptr, "mt_host_call_compile");
+        if (mtm) {
+            auto fn_tls = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(warpcc_jit_sym(mtm, "mt_vec_tls"));
+            auto fn_thr = reinterpret_cast<int64_t (*)(int64_t)>(warpcc_jit_sym(mtm, "mt_with_inner_thread"));
+            std::atomic<int> mt_ok{0};
+            std::vector<std::thread> ts;
+            for (int t = 1; t <= 8; ++t) {
+                ts.emplace_back([&, t]() {
+                    bool ok = true;
+                    for (int rep = 0; rep < 20; ++rep) {
+                        int64_t got = fn_tls(t, 16);
+                        int64_t expect_sum = 0;
+                        for (int64_t k = 0; k < 16; ++k) expect_sum += (t + k);
+                        if (got != t * 1000 + 2 * expect_sum) ok = false;
+                        if (fn_thr(t * 10 + rep) != (t * 10 + rep) * 7 + 3) ok = false;
+                    }
+                    if (ok) mt_ok.fetch_add(1);
+                });
+            }
+            for (auto& th : ts) th.join();
+            check(mt_ok.load() == 8, "mt_host_calls_tls_malloc_stdthread", std::to_string(mt_ok.load()) + "/8 threads");
+            warpcc_jit_unload(mtm);
+        }
+
+        // (c) Closed-world allow_default_dlsym=0 blocks ambient libc symbol, allow_default_dlsym=1 allows it (WCC-P0-5)
+#if defined(__APPLE__)
+        const char* amb_src = "extern \"C\" unsigned long long mach_continuous_time(void);\nextern \"C\" unsigned int call_amb() { return mach_continuous_time() != 0ULL ? 1u : 0u; }\n";
+#else
+        const char* amb_src = "extern \"C\" const char* gnu_get_libc_version(void);\nextern \"C\" unsigned int call_amb() { return gnu_get_libc_version() != nullptr ? 1u : 0u; }\n";
+#endif
+        char* amb_err = nullptr;
+        WarpccJitMod* amb_blocked = warpcc_jit_compile_and_load(ctx, amb_src, std::strlen(amb_src), nullptr, 0, &amb_err);
+        check(amb_blocked == nullptr && amb_err != nullptr && std::strstr(amb_err, "unresolved") != nullptr,
+              "closed_world_blocks_ambient_dlsym");
+        if (amb_blocked) warpcc_jit_unload(amb_blocked);
+        if (amb_err) warpcc_jit_free(amb_err);
+
+        WarpccJitOpts open_opts{};
+        warpcc_jit_opts_init(&open_opts);
+        open_opts.warpcc_bin = warpcc_bin;
+        open_opts.allow_default_dlsym = 1;
+        WarpccJitCtx* open_ctx = warpcc_jit_create(&open_opts, nullptr);
+        if (open_ctx) {
+            WarpccJitMod* amb_ok = must_compile_load(open_ctx, amb_src);
+            auto gp = amb_ok ? reinterpret_cast<unsigned int (*)()>(warpcc_jit_sym(amb_ok, "call_amb")) : nullptr;
+            check(gp && gp() != 0u, "opt_in_default_dlsym_allows_ambient");
+            if (amb_ok) warpcc_jit_unload(amb_ok);
+            warpcc_jit_destroy(open_ctx);
+        }
+
+        // (d) 600 concurrent loaded JIT modules with thread_local & std::thread (WCC-P0-6: no PTHREAD_KEYS_MAX crash!)
+        {
+            const char* ksrc = "#include <thread>\nstatic thread_local int x = 7;\nextern \"C\" int f(int a) { int r=0; std::thread t([&]{ r = a + x; }); t.join(); return r; }\n";
+            uint8_t* kblob = nullptr;
+            size_t klen = 0;
+            int krc = warpcc_jit_compile_blob(ctx, ksrc, std::strlen(ksrc), &kblob, &klen, nullptr);
+            std::vector<WarpccJitMod*> mods;
+            bool loaded_all = (krc == 0 && kblob);
+            if (loaded_all) {
+                mods.reserve(600);
+                for (int i = 0; i < 600; ++i) {
+                    WarpccJitMod* m = warpcc_jit_load_blob(ctx, kblob, klen, nullptr, 0, nullptr);
+                    if (!m) { loaded_all = false; break; }
+                    mods.push_back(m);
+                }
+                if (loaded_all) {
+                    auto f0 = reinterpret_cast<int (*)(int)>(warpcc_jit_sym(mods.front(), "f"));
+                    auto f599 = reinterpret_cast<int (*)(int)>(warpcc_jit_sym(mods.back(), "f"));
+                    loaded_all = f0 && f599 && f0(35) == 42 && f599(35) == 42;
+                }
+                for (auto* m : mods) warpcc_jit_unload(m);
+                warpcc_jit_free(kblob);
+            }
+            check(loaded_all, "concurrent_600_tls_modules_no_pthread_key_exhaustion");
+        }
+
+        // (e) C++ static destructor & std::atexit run on warpcc_jit_unload (WCC-P1-6)
+        {
+            static std::atomic<int> dtor_hits{0};
+            static auto mark_dtor = +[](int v) { dtor_hits.fetch_add(v); };
+            dtor_hits.store(0);
+            WarpccHostSym dsym[] = {{"test_mark_dtor", reinterpret_cast<void*>(mark_dtor)}};
+            const char* dsrc = R"CPP(
+#include <cstdlib>
+extern "C" void test_mark_dtor(int v);
+struct DtorProbe {
+    ~DtorProbe() { test_mark_dtor(10); }
+};
+static DtorProbe g_probe;
+static void atexit_cb() { test_mark_dtor(5); }
+extern "C" int run_reg() { std::atexit(atexit_cb); return 1; }
+)CPP";
+            WarpccJitMod* dm = must_compile_load(ctx, dsrc, dsym, 1);
+            if (dm) {
+                auto fn = reinterpret_cast<int (*)()>(warpcc_jit_sym(dm, "run_reg"));
+                if (fn) fn();
+                warpcc_jit_unload(dm);
+            }
+            check(dtor_hits.load() == 15, "unload_runs_dtors_and_atexit", "hits=" + std::to_string(dtor_hits.load()));
+        }
+
+        // (f) Over-page alignas(32768) RO & RW globals + std::getenv("PATH") inside JIT (WCC-P1-8, WCC-P1-12)
+        {
+            const char* asrc = R"CPP(
+#include <cstdint>
+#include <cstdlib>
+alignas(32768) static const uint64_t kBigRo[4] = {11, 22, 33, 44};
+alignas(32768) static uint64_t gBigRw[4] = {5, 6, 7, 8};
+extern "C" int check_align_and_env() {
+    uintptr_t ro_a = reinterpret_cast<uintptr_t>(kBigRo);
+    uintptr_t rw_a = reinterpret_cast<uintptr_t>(gBigRw);
+    const char* p = std::getenv("PATH");
+    return ((ro_a % 32768) == 0 && (rw_a % 32768) == 0 && kBigRo[3] == 44 && gBigRw[2] == 7 && p && p[0]) ? 1 : 0;
+}
+)CPP";
+            WarpccJitMod* am = must_compile_load(ctx, asrc);
+            auto fn = am ? reinterpret_cast<int (*)()>(warpcc_jit_sym(am, "check_align_and_env")) : nullptr;
+            check(fn && fn() == 1, "overpage_align_32k_and_getenv");
+            if (am) warpcc_jit_unload(am);
+        }
+
+        // (g) enable_plugins=0 disables re plugin (WCC-P1-1), disallowed extra_flags & host #include blocked (WCC-P1-2)
+        {
+            const char* bad_flags[] = {"-MD", "-MF", "/tmp/wjit_evil.d"};
+            WarpccJitOpts bopts{};
+            warpcc_jit_opts_init(&bopts);
+            bopts.warpcc_bin = warpcc_bin;
+            bopts.extra_flags = bad_flags;
+            bopts.n_extra_flags = 3;
+            char* berr = nullptr;
+            WarpccJitCtx* bctx = warpcc_jit_create(&bopts, &berr);
+            check(bctx == nullptr && berr != nullptr && std::strstr(berr, "disallowed") != nullptr,
+                  "disallowed_extra_flags_rejected");
+            if (bctx) warpcc_jit_destroy(bctx);
+            if (berr) warpcc_jit_free(berr);
+
+            const char* inc_src = "#include \"/etc/hosts\"\nextern \"C\" int f() { return 0; }\n";
+            char* idiag = nullptr;
+            WarpccJitMod* im = warpcc_jit_compile_and_load(ctx, inc_src, std::strlen(inc_src), nullptr, 0, &idiag);
+            check(im == nullptr, "host_include_blocked_by_default");
+            if (im) warpcc_jit_unload(im);
+            if (idiag) warpcc_jit_free(idiag);
+
+            WarpccJitOpts npopts{};
+            warpcc_jit_opts_init(&npopts);
+            npopts.warpcc_bin = warpcc_bin;
+            npopts.enable_plugins = 0;
+            WarpccJitCtx* npctx = warpcc_jit_create(&npopts, nullptr);
+            if (npctx) {
+                const char* rsrc = "#include <string_view>\nextern \"C\" int f(const char* s) { return re`abc`.search(s) ? 1 : 0; }\n";
+                char* npdiag = nullptr;
+                WarpccJitMod* npm = warpcc_jit_compile_and_load(npctx, rsrc, std::strlen(rsrc), nullptr, 0, &npdiag);
+                check(npm == nullptr, "enable_plugins_0_disables_plugins");
+                if (npm) warpcc_jit_unload(npm);
+                if (npdiag) warpcc_jit_free(npdiag);
+                warpcc_jit_destroy(npctx);
+            }
+        }
+
+        // (h) Adversarial WJIT0002 loader: unaligned init_offset, signed reloc overflow, cross-arch reloc, live host pthread_key survival (WCC-P0-2, WCC-P0-3)
+        {
+            pthread_key_t host_key{};
+            check(::pthread_key_create(&host_key, nullptr) == 0, "create_live_host_pthread_key");
+            ::pthread_setspecific(host_key, reinterpret_cast<void*>(0x1234));
+
+            const char* s = "extern \"C\" int ok(int x) { return x + 1; }\n";
+            uint8_t* vb = nullptr;
+            size_t vl = 0;
+            if (warpcc_jit_compile_blob(ctx, s, std::strlen(s), &vb, &vl, nullptr) == 0 && vb) {
+                // Unaligned init_offset=1
+                std::vector<uint8_t> m1(vb, vb + vl);
+                warpcc_wjit::WjitHeader h{};
+                std::memcpy(&h, m1.data(), sizeof(h));
+                h.init_offset = 1;
+                std::memcpy(m1.data(), &h, sizeof(h));
+                char* e1 = nullptr;
+                check(warpcc_jit_load_blob(ctx, m1.data(), m1.size(), nullptr, 0, &e1) == nullptr, "reject_unaligned_init_offset");
+                warpcc_jit_free(e1);
+
+                // Reloc addend = INT64_MAX & cross-arch reloc kind
+                std::vector<uint8_t> m2(vb, vb + vl);
+                std::memcpy(&h, m2.data(), sizeof(h));
+                if (h.n_code_relocs > 0) {
+                    size_t off_cr = sizeof(h) + h.code_size + h.rodata_size + h.data_size
+                        + h.n_imports * sizeof(warpcc_wjit::WjitImport)
+                        + h.n_exports * sizeof(warpcc_wjit::WjitExport);
+                    warpcc_wjit::WjitCodeReloc cr{};
+                    std::memcpy(&cr, m2.data() + off_cr, sizeof(cr));
+                    cr.addend = INT64_MAX;
+                    std::memcpy(m2.data() + off_cr, &cr, sizeof(cr));
+                    char* e2 = nullptr;
+                    check(warpcc_jit_load_blob(ctx, m2.data(), m2.size(), nullptr, 0, &e2) == nullptr, "reject_reloc_addend_overflow");
+                    warpcc_jit_free(e2);
+
+                    m2.assign(vb, vb + vl);
+                    std::memcpy(&cr, m2.data() + off_cr, sizeof(cr));
+#if defined(__aarch64__)
+                    cr.kind = warpcc_wjit::WJIT_RELOC_X64_REL32;
+#else
+                    cr.kind = warpcc_wjit::WJIT_RELOC_A64_CALL26;
+#endif
+                    std::memcpy(m2.data() + off_cr, &cr, sizeof(cr));
+                    char* e3 = nullptr;
+                    check(warpcc_jit_load_blob(ctx, m2.data(), m2.size(), nullptr, 0, &e3) == nullptr, "reject_cross_arch_reloc");
+                    warpcc_jit_free(e3);
+                }
+                warpcc_jit_free(vb);
+            }
+            // Verify live host pthread_key_t is completely intact
+            check(::pthread_getspecific(host_key) == reinterpret_cast<void*>(0x1234)
+                  && ::pthread_key_delete(host_key) == 0, "live_host_pthread_key_unharmed");
+        }
     }
 
     warpcc_jit_destroy(ctx);

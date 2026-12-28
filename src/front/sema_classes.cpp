@@ -8928,18 +8928,24 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
 }
 
 void Parser::wrap_main_for_statics() {
-    if (static_objs_.empty() || !prog_.main) return;
+    if (static_objs_.empty() || (!prog_.main && !parse_setup.shared)) return;
     for (usize i = 0; i < static_objs_.size(); ++i)
         if (Func* d = full_dtor(static_objs_[i].obj->ty->elem()); d && !d->body) use(d), drain_lazy();
     no_static_pick_ = true;
     Func* user = prog_.main;
-    user->name = interner().intern("main.user");
-    Func* w = arena().make<Func>();
-    w->name = interner().intern("main");
-    w->ty = user->ty;
-    w->loc = user->loc;
-    prog_.funcs.push_back(w);
-    SrcLoc loc = user->loc;
+    Func* w = nullptr;
+    SrcLoc loc{};
+    if (user) {
+        user->name = interner().intern("main.user");
+        w = arena().make<Func>();
+        w->name = interner().intern("main");
+        w->ty = user->ty;
+        w->loc = user->loc;
+        prog_.funcs.push_back(w);
+        loc = user->loc;
+    } else {
+        loc = static_objs_[0].obj->loc;
+    }
     Func* sf = internal_func(interner().intern("main.statics"), void_type, {});
     sf->loc = loc;
     Override in_sf(fn_, sf);
@@ -9006,6 +9012,17 @@ void Parser::wrap_main_for_statics() {
     again->expr = run_handlers(int_lit(0, long_type));
     sb->list().push_back(again);
     sf->body = sb;
+    use(sf);
+    if (!user) {
+        Func* gi = global_init_func();
+        Override in_gi(fn_, gi);
+        Stmt* reg = expr_stmt(
+            rt_call(HookId::rt_statics_register, {addr_of(var_ref(static_seq_, loc)), func_address(sf, loc)}, loc),
+            loc
+        );
+        gi->body->list().insert(gi->body->list().begin(), reg);
+        return;
+    }
     fn_ = w;
     Expr* call_main = mk(ExprKind::Call, int_type, loc);
     call_main->fn = user;
@@ -9017,7 +9034,6 @@ void Parser::wrap_main_for_statics() {
         call_main->args().push_back(var_ref(v, loc));
     }
     use(user);
-    use(sf);
     w->body = block_of({expr_stmt(
         rt_call(HookId::rt_statics_register, {addr_of(var_ref(static_seq_, loc)), func_address(sf, loc)}, loc), loc
     ), return_of(call_main, loc)}, loc);

@@ -212,10 +212,12 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
     }
 
     // Count RELATIVE relocations needed for RW segment:
-    // 1 for init_array (if shared) + 1 for TCB self-pointer (if shared) + all live global relocs (if shared) + imports (GLOB_DAT)
+    // 1 for init_array (if shared) + optional 1 for fini_array + 1 for TCB self-pointer (if shared) + all live global relocs (if shared) + imports (GLOB_DAT)
+    const Function* shared_fini = is_shared ? find_function(m, "__ftl_shared_fini") : nullptr;
+    const bool has_fini = is_shared && shared_fini && shared_fini->text_pos >= 0;
     usize n_rel_ptrs = 0;
     if (is_shared) {
-        n_rel_ptrs += 2; // init_array[0] + tcb[0]
+        n_rel_ptrs += has_fini ? 3 : 2; // init_array[0] + optional fini_array[0] + tcb[0]
         for (usize i = 0; i < m.globals.size(); ++i) {
             const auto& g = m.globals[i];
             if (g.zero || !glob_live[i]) continue;
@@ -302,11 +304,17 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
     };
 
     u64 init_array_addr = 0;
+    u64 fini_array_addr = 0;
     if (is_shared) {
         rw_align(8);
         init_array_addr = rw_seg_addr + data.size();
         u64 v = text_addr;
         data.insert(data.end(), reinterpret_cast<const u8*>(&v), reinterpret_cast<const u8*>(&v) + 8);
+        if (has_fini) {
+            fini_array_addr = rw_seg_addr + data.size();
+            u64 fv = text_addr + u64(shared_fini->text_pos);
+            data.insert(data.end(), reinterpret_cast<const u8*>(&fv), reinterpret_cast<const u8*>(&fv) + 8);
+        }
     }
 
     // Reserve .dynamic entries (we know exact count!)
@@ -317,6 +325,10 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
     if (is_shared) {
         dyn_entries.push_back({25, init_array_addr}); // DT_INIT_ARRAY
         dyn_entries.push_back({27, 8}); // DT_INIT_ARRAYSZ
+        if (has_fini) {
+            dyn_entries.push_back({26, fini_array_addr}); // DT_FINI_ARRAY
+            dyn_entries.push_back({28, 8}); // DT_FINI_ARRAYSZ
+        }
     }
     dyn_entries.push_back({4, hash_addr}); // DT_HASH
     dyn_entries.push_back({5, dynstr_addr}); // DT_STRTAB
@@ -424,6 +436,7 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
 
     if (is_shared) {
         emit_rela(init_array_addr, r_relative, i64(text_addr));
+        if (has_fini) emit_rela(fini_array_addr, r_relative, i64(text_addr + u64(shared_fini->text_pos)));
         emit_rela(tcb_addr, r_relative, i64(tcb_addr));
     }
 

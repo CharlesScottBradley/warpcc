@@ -193,19 +193,51 @@ void __ftl_thread_exit(void* r) {
   __ftl_tls_dtors();
   if (__ftl_exit_notes_run) __ftl_exit_notes_run();
   __ftl_free_later(0);
+#if !defined(__ftl_host_os__)
+  int prev_live = __FTL_XADD4(&__ftl_live_threads, -1);
+  if (!__ftl_wjit_mod_id && prev_live == 1) exit(0);
+  if (!t) {
+    if (__ftl_wjit_mod_id) __warpcc_jit_thread_exit();
+    __builtin_syscall(__FTL_NR_set_tid_address, (long)&__ftl_main_thread.tid);
+    for (;;) __builtin_syscall(__FTL_NR_exit, 0);
+  }
+#else
   if (__FTL_XADD4(&__ftl_live_threads, -1) == 1) exit(0);
   if (!t) {
     __builtin_syscall(__FTL_NR_set_tid_address, (long)&__ftl_main_thread.tid);
     for (;;) __builtin_syscall(__FTL_NR_exit, 0);
   }
+#endif
   if (__ftl_alloca_base)
     __builtin_syscall(__FTL_NR_munmap, (long)__ftl_alloca_base, __ftl_alloca_cap);
   __ftl_owner_exit();
   __ftl_spare_put_all_at_exit();
   for (int k = 0; k < 4; k++)
     if (__ftl_big_cache[k]) __builtin_syscall(__FTL_NR_munmap, (long)(__ftl_big_cache[k] - 16), __ftl_big_size(__ftl_big_cache[k]) + 16);
+#if !defined(__ftl_host_os__)
+  if (__ftl_wjit_mod_id) {
+    unsigned long all = ~0UL;
+    __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&all, 0, 8);
+    __FTL_XCHG4(&t->tid, 0);
+    __builtin_syscall(__FTL_NR_futex, (long)&t->tid, 1, 0x7fffffff, 0, 0, 0);
+    __warpcc_jit_thread_exit();
+  }
+#endif
   for (;;) __builtin_syscall(__FTL_NR_exit, 0);
 }
+#if !defined(__ftl_host_os__)
+void* __ftl_wjit_thread_tramp(void* arg) {
+  struct __ftl_thread* t = (struct __ftl_thread*)arg;
+  __ftl_self_thread = t;
+  __ftl_tid = (int)__builtin_syscall(__FTL_NR_gettid);
+  __FTL_CAS4(&t->tid, -1, __ftl_tid);
+  __ftl_tls_init();
+  if (__FTL_LOADP(&__ftl_dead_owners)) __ftl_me_get();
+  __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&t->sigmask, 0, 8);
+  __ftl_thread_exit(t->fn(t->arg));
+  return 0;
+}
+#endif
 void __ftl_thread_main(struct __ftl_thread* t) {
   __ftl_self_thread = t;
   __ftl_tid = (int)__builtin_syscall(__FTL_NR_gettid);
@@ -216,56 +248,136 @@ void __ftl_thread_main(struct __ftl_thread* t) {
 }
 #if !defined(__ftl_host_os__)
 [[ftl::hooks(rt_shared_tls_get = __ftl_shared_tls_get)]];
-#define __FTL_STLS_CAP 512
-static unsigned long __ftl_stls_tp[__FTL_STLS_CAP];
-static void* __ftl_stls_tcb[__FTL_STLS_CAP];
+struct __ftl_stls_entry {
+  unsigned long tp;
+  void* tcb;
+};
+struct __ftl_stls_alloc {
+  struct __ftl_stls_alloc* next;
+  char* map;
+  long bytes;
+};
+static struct __ftl_stls_entry* __ftl_stls_tab;
+static unsigned long __ftl_stls_cap;
+static unsigned long __ftl_stls_used;
+static struct __ftl_stls_alloc* __ftl_stls_allocs;
 static int __ftl_stls_lock = 0;
+
+static int __ftl_stls_grow(void) {
+  unsigned long ncap = __ftl_stls_cap ? __ftl_stls_cap * 2 : 1024;
+  long bytes = (long)((ncap * sizeof(struct __ftl_stls_entry) + 4095) & ~4095UL);
+  char* m = (char*)__builtin_syscall(__FTL_NR_mmap, 0, bytes, 3, 0x22, -1, 0);
+  if ((unsigned long)m > (unsigned long)-4096L) return 0;
+  struct __ftl_stls_entry* ntab = (struct __ftl_stls_entry*)m;
+  struct __ftl_stls_entry* otab = __ftl_stls_tab;
+  unsigned long ocap = __ftl_stls_cap;
+  for (unsigned long i = 0; i < ocap; ++i) {
+    if (!otab[i].tp) continue;
+    unsigned long mask = ncap - 1;
+    unsigned long idx = ((otab[i].tp >> 6) ^ (otab[i].tp >> 15)) & mask;
+    while (ntab[idx].tp) idx = (idx + 1) & mask;
+    ntab[idx] = otab[i];
+  }
+  __ftl_stls_tab = ntab;
+  __ftl_stls_cap = ncap;
+  if (otab) {
+    long obytes = (long)((ocap * sizeof(struct __ftl_stls_entry) + 4095) & ~4095UL);
+    __builtin_syscall(__FTL_NR_munmap, (long)otab, obytes);
+  }
+  return 1;
+}
 
 __attribute__((noinline)) void* __ftl_shared_tls_get(void) {
   unsigned long tp = (unsigned long)__builtin_ftl_asm(19);
   if (!tp) return (void*)__ftl_tls_info[2];
-  if (((unsigned long*)tp)[0] == tp && ((unsigned long*)tp)[6] == 0x57415250544C5331UL) return (void*)tp;
-  unsigned idx = (unsigned)((tp >> 6) ^ (tp >> 15)) & (__FTL_STLS_CAP - 1);
-  for (unsigned probe = 0; probe < __FTL_STLS_CAP; ++probe) {
-    unsigned s = (idx + probe) & (__FTL_STLS_CAP - 1);
-    unsigned long cur = __FTL_LOAD8((long*)&__ftl_stls_tp[s]);
-    if (cur == tp) return __ftl_stls_tcb[s];
-    if (cur == 0) break;
-  }
+  unsigned long cookie = (unsigned long)&__ftl_tls_info[0];
+  if (((unsigned long*)tp)[0] == tp && ((unsigned long*)tp)[6] == cookie) return (void*)tp;
   while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
-  for (unsigned probe = 0; probe < __FTL_STLS_CAP; ++probe) {
-    unsigned s = (idx + probe) & (__FTL_STLS_CAP - 1);
-    unsigned long cur = __ftl_stls_tp[s];
+  if (!__ftl_stls_tab && !__ftl_stls_grow()) {
+    __FTL_XCHG4(&__ftl_stls_lock, 0);
+    return (void*)__ftl_tls_info[2];
+  }
+  unsigned long mask = __ftl_stls_cap - 1;
+  unsigned long idx = ((tp >> 6) ^ (tp >> 15)) & mask;
+  for (unsigned long probe = 0; probe < __ftl_stls_cap; ++probe) {
+    unsigned long s = (idx + probe) & mask;
+    unsigned long cur = __ftl_stls_tab[s].tp;
     if (cur == tp) {
-      void* found = __ftl_stls_tcb[s];
+      void* found = __ftl_stls_tab[s].tcb;
       __FTL_XCHG4(&__ftl_stls_lock, 0);
       return found;
     }
     if (cur == 0) {
+      if ((__ftl_stls_used + 1) * 2 >= __ftl_stls_cap) {
+        if (!__ftl_stls_grow()) {
+          __FTL_XCHG4(&__ftl_stls_lock, 0);
+          return (void*)__ftl_tls_info[2];
+        }
+        mask = __ftl_stls_cap - 1;
+        s = ((tp >> 6) ^ (tp >> 15)) & mask;
+        while (__ftl_stls_tab[s].tp) s = (s + 1) & mask;
+      }
       long tls = __ftl_tls_info[1];
       long align = __ftl_tls_info[3] > 64 ? __ftl_tls_info[3] : 64;
       long init = __ftl_tls_info[4];
-      long bytes = (tls + 64 + align + 4095) & ~4095L;
+      long hdr = (long)sizeof(struct __ftl_stls_alloc);
+      long bytes = (hdr + tls + 64 + align + 4095) & ~4095L;
       char* map = (char*)__builtin_syscall(__FTL_NR_mmap, 0, bytes, 3, 0x22, -1, 0);
       if ((unsigned long)map > (unsigned long)-4096L) {
         __FTL_XCHG4(&__ftl_stls_lock, 0);
         return (void*)__ftl_tls_info[2];
       }
-      char* tcb = (char*)(((unsigned long)(map + tls) + (unsigned long)(align - 1)) & ~(unsigned long)(align - 1));
+      char* tcb = (char*)(((unsigned long)(map + hdr + tls) + (unsigned long)(align - 1)) & ~(unsigned long)(align - 1));
       *(char**)tcb = tcb;
-      ((unsigned long*)tcb)[6] = 0x57415250544C5331UL;
+      ((unsigned long*)tcb)[6] = cookie;
+      if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
       if (init > 0) {
         void* memcpy(void* d, const void* src, unsigned long n);
         memcpy(tcb - init, (char*)__ftl_tls_info[0] + (tls - init), (unsigned long)init);
       }
-      __ftl_stls_tcb[s] = tcb;
-      __FTL_XCHG8((long*)&__ftl_stls_tp[s], (long)tp);
+      struct __ftl_stls_alloc* node = (struct __ftl_stls_alloc*)map;
+      node->map = map;
+      node->bytes = bytes;
+      node->next = __ftl_stls_allocs;
+      __ftl_stls_allocs = node;
+      __ftl_stls_tab[s].tcb = tcb;
+      __ftl_stls_tab[s].tp = tp;
+      __ftl_stls_used++;
       __FTL_XCHG4(&__ftl_stls_lock, 0);
       return tcb;
     }
   }
   __FTL_XCHG4(&__ftl_stls_lock, 0);
   return (void*)__ftl_tls_info[2];
+}
+
+void __ftl_shared_fini(void) {
+  if (__ftl_statics_hook) {
+    __ftl_statics_hook();
+    __ftl_statics_hook = 0;
+  }
+  if (__ftl_atexit_hook) __ftl_atexit_hook();
+  if (__ftl_fflush_hook) __ftl_fflush_hook();
+  if (!__ftl_wjit_mod_id) {
+    while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
+    struct __ftl_stls_alloc* p = __ftl_stls_allocs;
+    __ftl_stls_allocs = 0;
+    struct __ftl_stls_entry* tab = __ftl_stls_tab;
+    unsigned long cap = __ftl_stls_cap;
+    __ftl_stls_tab = 0;
+    __ftl_stls_cap = 0;
+    __ftl_stls_used = 0;
+    __FTL_XCHG4(&__ftl_stls_lock, 0);
+    while (p) {
+      struct __ftl_stls_alloc* nx = p->next;
+      __builtin_syscall(__FTL_NR_munmap, (long)p->map, p->bytes);
+      p = nx;
+    }
+    if (tab && cap) {
+      long bytes = (long)((cap * sizeof(struct __ftl_stls_entry) + 4095) & ~4095UL);
+      __builtin_syscall(__FTL_NR_munmap, (long)tab, bytes);
+    }
+  }
 }
 
 long __ftl_clone(long flags, char* stack, int* ptid, int* ctid, char* tls, struct __ftl_thread* t) {
@@ -330,7 +442,10 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
   long flags = stack, size = (tls + 128 + align + 4095) & ~4095L;
 #else
   long g = (long)__FTL_PAGE;
-  long flags = 0x3d0f00, size = (g + stack + tls + 64 + align + g - 1) & -g;
+  long flags = 0x3d0f00;
+  long size = __ftl_wjit_mod_id
+      ? ((tls + 128 + align + g - 1) & -g)
+      : ((g + stack + tls + 64 + align + g - 1) & -g);
 #endif
   char* map = __ftl_stack_reuse(size);
   int reused = map != 0;
@@ -339,7 +454,7 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
     if (r < 0 && r > -4096) return 0;
     map = (char*)r;
 #if !defined(__ftl_host_os__)
-    __builtin_syscall(__FTL_NR_mprotect, (long)map, g, 0);
+    if (!__ftl_wjit_mod_id) __builtin_syscall(__FTL_NR_mprotect, (long)map, g, 0);
 #endif
   }
   struct __ftl_thread* t = (struct __ftl_thread*)(map + size - 64);
@@ -351,29 +466,46 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
     memset(z, 0, (unsigned long)(a - z));
     memset(b, 0, (unsigned long)(map + size - b));
   }
-  *(char**)tcb = tcb;
-  ((unsigned long*)tcb)[6] = 0x57415250544C5331UL;
-  if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
-  char* block = tcb - tls;
-  void* memcpy(void* d, const void* s, unsigned long n);
-  long init = __ftl_tls_info[4];
-  if (init) memcpy(block + tls - init, (char*)__ftl_tls_info[0] + tls - init, (unsigned long)init);
+  if (!__ftl_wjit_mod_id) {
+    *(char**)tcb = tcb;
+    ((unsigned long*)tcb)[6] = (unsigned long)&__ftl_tls_info[0];
+    if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
+    char* block = tcb - tls;
+    void* memcpy(void* d, const void* s, unsigned long n);
+    long init = __ftl_tls_info[4];
+    if (init) memcpy(block + tls - init, (char*)__ftl_tls_info[0] + tls - init, (unsigned long)init);
+  }
   t->fn = fn;
   t->arg = arg;
   t->map = map;
   t->map_size = size;
   if (out) *out = (unsigned long)t;
-  char* sp = (char*)((long)block & ~15L);
+  char* sp = (char*)((long)(tcb - tls) & ~15L);
   __FTL_XADD4(&__ftl_live_threads, 1);
   unsigned long all = ~0UL;
   __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&all, (long)&t->sigmask, 8);
-  long c = __ftl_clone(flags, sp, &t->tid, &t->tid, tcb, t);
+  long c;
+#if !defined(__ftl_host_os__)
+  if (__ftl_wjit_mod_id) {
+    t->tid = -1;
+    c = __warpcc_jit_thread_spawn(__ftl_wjit_mod_id, t, stack);
+  } else
+#endif
+  {
+    c = __ftl_clone(flags, sp, &t->tid, &t->tid, tcb, t);
+  }
   __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&t->sigmask, 0, 8);
   if (c < 0) {
+    t->tid = 0;
     __FTL_XADD4(&__ftl_live_threads, -1);
     __builtin_syscall(__FTL_NR_munmap, (long)map, size);
     return 0;
   }
+#if !defined(__ftl_host_os__)
+  if (__ftl_wjit_mod_id) {
+    while (__FTL_LOAD4(&t->tid) == -1) sched_yield();
+  }
+#endif
   return t;
 }
 void* __ftl_thread_join(struct __ftl_thread* t) {

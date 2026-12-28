@@ -81,8 +81,8 @@ bool is_allowlisted_external(StringView raw) {
     if (s.empty()) return false;
     if (is_explicitly_forbidden(s)) return false;
 
-    // Compile-time regex plugin support namespace and local closure invocations
-    // (closure body calls are rolled up into the enclosing Decl::calls by view.cpp).
+    // Compile-time regex plugin support namespace (bodies are still exhaustively audited post-lowering by IR::verify_warpdb_udfs)
+    // and local closure invocations (closure body calls are rolled up into the enclosing Decl::calls by view.cpp).
     if (s.starts_with("re::") || s == "(lambda)::operator()" || s.ends_with("::(lambda)::operator()"))
         return true;
 
@@ -111,12 +111,12 @@ bool is_allowlisted_external(StringView raw) {
         return false;
     }
 
-    // Pure arithmetic/comparison/indexing operators (excluding new/delete already denied above).
+    // Pure arithmetic/comparison/indexing operators (excluding new/delete and stream << / >>).
     StringView tail = unqualified_tail(s);
     if (tail.starts_with("operator")) {
         static constexpr StringView kOps[] = {
             "operator+", "operator-", "operator*", "operator/", "operator%",
-            "operator&", "operator|", "operator^", "operator~", "operator<<", "operator>>",
+            "operator&", "operator|", "operator^", "operator~",
             "operator==", "operator!=", "operator<", "operator<=", "operator>", "operator>=",
             "operator<=>", "operator&&", "operator||", "operator!",
             "operator+=", "operator-=", "operator*=", "operator/=", "operator%=",
@@ -165,7 +165,7 @@ bool is_allowlisted_external(StringView raw) {
         // Explicit WarpDB pure read/value runtime helpers
         "gs_ptr", "gs_len", "gs_sv", "gs_bytes", "gs_eq", "gs_cmp", "gs_hash", "gs_like", "gs_ilike",
         "gs_contains", "gs_starts_with", "gs_ends_with", "gs_lit", "gs_from_cstr", "gs_make_owned",
-        "gs_concat", "gs_lower", "gs_upper", "gs_trim", "gs_substr", "gs_utf8_len", "GSArena::alloc",
+        "gs_concat", "gs_lower", "gs_upper", "gs_trim", "gs_substr", "gs_utf8_len",
         "warp_udf_sv", "warp_make_gs", "warp_upper", "warp_lower", "warp_substr",
         "warp_date_year", "warp_date_month", "warp_date_day",
         "warp_ts_year", "warp_ts_month", "warp_ts_day", "warp_ts_hour", "warp_ts_minute", "warp_ts_second"
@@ -176,20 +176,23 @@ bool is_allowlisted_external(StringView raw) {
     return false;
 }
 
-bool in_warp_udaf_ns(const Decl* d) {
+bool in_warp_udf_ns(const Decl* d) {
     if (!d) return false;
-    if (d->qualified.starts_with("warp_udaf_")) return true;
+    if (d->qualified.starts_with("warp_udaf_") || d->qualified.starts_with("warp_udf_")) return true;
     for (const Decl* p = d->parent; p; p = p->parent) {
-        if (p->is(Decl::Kind::Namespace) && (p->name.starts_with("warp_udaf_") || p->qualified.starts_with("warp_udaf_")))
+        if (p->is(Decl::Kind::Namespace)
+            && (p->name.starts_with("warp_udaf_") || p->qualified.starts_with("warp_udaf_")
+                || p->name.starts_with("warp_udf_") || p->qualified.starts_with("warp_udf_")))
             return true;
     }
     return false;
 }
 
-bool is_safe_builtin_class(StringView q) {
-    StringView s = strip_prefix(q, "::");
-    return s.starts_with("std::") || s.starts_with("re::")
-        || s == "GSView" || s == "DiskGS" || s == "GSArena";
+bool is_safe_builtin_class(const Decl* cls) {
+    if (!cls) return false;
+    StringView s = strip_prefix(cls->qualified, "::");
+    if (cls->attr("warpdb", "arena") && s == "GSArena") return true;
+    return s == "GSView" || s == "DiskGS";
 }
 
 void check_udf_program(const Program& prog, Diags& diags) {
@@ -220,7 +223,7 @@ void check_udf_program(const Program& prog, Diags& diags) {
 
     auto audit_class_decl = [&](auto& self_cls, const Decl* cls) -> void {
         if (!cls || !cls->is(Decl::Kind::Class)) return;
-        if (is_safe_builtin_class(cls->qualified)) return;
+        if (is_safe_builtin_class(cls)) return;
         if (!visited_classes.insert(cls).second) return;
         for (const Decl* m : cls->members) {
             if (m->is(Decl::Kind::Function)) {
@@ -282,11 +285,11 @@ void check_udf_program(const Program& prog, Diags& diags) {
                 diags.error(d->pos, "constructor/destructor attribute on '" + d->qualified
                                         + "' is forbidden when [[warpdb::udf]] is active");
             }
-            if (in_warp_udaf_ns(d)) push(d);
+            if (in_warp_udf_ns(d)) push(d);
         } else if (d->is(Decl::Kind::Class)) {
-            if (in_warp_udaf_ns(d)) audit_class_decl(audit_class_decl, d);
+            if (in_warp_udf_ns(d)) audit_class_decl(audit_class_decl, d);
         } else if (d->is(Decl::Kind::Variable)) {
-            if (in_warp_udaf_ns(d)) {
+            if (in_warp_udf_ns(d)) {
                 if (!d->is_constexpr) {
                     diags.error(d->pos, "non-constexpr namespace variable '" + d->qualified
                                             + "' is forbidden inside [[warpdb::udf]]");
@@ -344,7 +347,8 @@ void check_udf_program(const Program& prog, Diags& diags) {
             }
 
             if (cs.callee) {
-                if (cs.callee->qualified == "GSArena::alloc" || cs.name == "GSArena::alloc")
+                if (cs.callee->parent && cs.callee->parent->attr("warpdb", "arena")
+                    && (cs.callee->qualified == "GSArena::alloc" || cs.callee->qualified == "::GSArena::alloc"))
                     continue;
                 if (cs.callee->has_body) {
                     push(cs.callee);
@@ -390,5 +394,5 @@ void check_udf_program(const Program& prog, Diags& diags) {
 FTLC_PLUGIN({
     .name = "warpdb",
     .check = Ftl::Plugins::WarpdbUdf::check_udf_program,
-    .attributes = {"udf"},
+    .attributes = {"udf", "arena"},
 });

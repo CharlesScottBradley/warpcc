@@ -23,6 +23,10 @@ class WarpccJitOpts(ctypes.Structure):
         ("n_host_syms", ctypes.c_size_t),
         ("extra_flags", ctypes.POINTER(ctypes.c_char_p)),
         ("n_extra_flags", ctypes.c_size_t),
+        ("allow_default_dlsym", ctypes.c_int),
+        ("allow_host_includes", ctypes.c_int),
+        ("compile_timeout_ms", ctypes.c_int),
+        ("max_workers", ctypes.c_int),
     ]
 
 

@@ -13,7 +13,7 @@ namespace {
 
 constexpr u64 image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
-constexpr usize headers_size = 4096;
+constexpr usize min_headers_size = 4096;
 constexpr usize stub_size = 12, sign_page = 4096;
 constexpr u32 min_macos = 11 << 16, sdk_macos = 14 << 16;
 
@@ -57,6 +57,10 @@ void put_segment(String& o, const Segment& s) {
         put_le(o, x.addr), put_le(o, x.size);
         for (u32 v : {u32(x.off), x.align, 0u, 0u, x.flags, 0u, 0u, 0u}) put_le(o, v);
     }
+}
+usize string_command_size(usize n_fields, usize str_len) {
+    usize at = 12 + 4 * n_fields;
+    return (at + str_len + 8) & ~usize(7);
 }
 void put_string_command(String& o, u32 cmd, InitList<u32> fields, StringView s) {
     u32 at = u32(12 + 4 * fields.size()), size = (at + u32(s.size()) + 8) & ~7u;
@@ -139,8 +143,6 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     if (emit_jit_blob_mode) { write_jit_blob(path, img, m); return; }
     const u64 image_base = img.shared ? 0 : Ftl::Backend::image_base;
-    usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
-    u64 text_addr = image_base + text_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
     Vec<i32> work;
     auto live = [&](bool is_string, i32 k) {
@@ -174,6 +176,39 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             if (r.global_index >= 0 || r.string_index >= 0)
                 live(r.global_index < 0, r.global_index < 0 ? r.string_index : r.global_index);
 
+    const Function* shared_fini = img.shared ? find_function(m, "__ftl_shared_fini") : nullptr;
+    const bool has_fini = img.shared && shared_fini && shared_fini->text_pos >= 0;
+    usize path_slash = StringView(path).rfind('/');
+    String ident(path_slash == StringView::npos ? StringView(path) : StringView(path).substr(path_slash + 1));
+
+    // Dynamically size Mach-O header + load commands (rounded up to page boundary) so linking many dylibs/rpaths never overflows.
+    usize needed_headers = 32; // mach_header_64
+    if (!img.shared) needed_headers += 72; // __PAGEZERO
+    needed_headers += 72 + 80 * 3; // __TEXT (__text, __stubs, __const)
+    needed_headers += 72 + 80 * (img.shared ? (has_fini ? 3 : 2) : 1); // __DATA_CONST
+    needed_headers += 72 + 80 * 2; // __DATA (__data, __bss)
+    if (img.debug) needed_headers += 72 + 80 * 16; // __DWARF headroom
+    needed_headers += 72; // __LINKEDIT
+    needed_headers += 48 + 24 + 80 + 24 + 24 + (img.shared ? 0 : 24) + 16; // dyld/symtab/dysymtab/uuid/build/main/codesig
+    if (img.shared) {
+        String id_name = !img.install_name.empty() ? img.install_name : ident;
+        needed_headers += string_command_size(3, id_name.size());
+    } else {
+        needed_headers += string_command_size(0, 13); // "/usr/lib/dyld"
+    }
+    for (StringView l : libraries) {
+        usize full_len = (l.contains('/') || l.starts_with("@"))
+            ? l.size()
+            : (27 + l.size() + 11 + l.size()); // "/System/Library/Frameworks/" + l + ".framework/" + l
+        needed_headers += string_command_size(3, full_len);
+    }
+    for (const String& rp : img.rpaths) needed_headers += string_command_size(0, rp.size());
+    usize headers_size = needed_headers <= min_headers_size
+        ? min_headers_size
+        : ((needed_headers + sign_page - 1) & ~usize(sign_page - 1));
+    usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
+    u64 text_addr = image_base + text_off;
+
     enum : u8 { Text, Const, Data };
     Vec<u8> place(m.globals.size(), Data);
     auto constant = [&](usize i) { place[i] = m.globals[i].relocs.empty() ? Text : Const; };
@@ -204,12 +239,17 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     con.data.resize(imports.size() * 8, 0);
     put_globals(con, Const);
     u64 mod_init_addr = 0;
+    u64 mod_term_addr = 0;
     usize con_const_size = con.data.size();
     if (img.shared) {
         con.align(8);
         con_const_size = con.data.size();
         mod_init_addr = con.end();
         con.data.resize(con.data.size() + 8, 0);
+        if (has_fini) {
+            mod_term_addr = con.end();
+            con.data.resize(con.data.size() + 8, 0);
+        }
     }
     Bytes data{round_page(con.end())};
     put_globals(data, Data);
@@ -253,6 +293,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     auto pointer = [&](u64 at, u64 v) { (at < data.addr ? con : data).set(at, v), pointers.push_back(at); };
     pointer(tcb, tcb);
     if (img.shared) pointer(mod_init_addr, text_addr);
+    if (has_fini) pointer(mod_term_addr, text_addr + u64(shared_fini->text_pos));
     for (usize i = 0; i < m.globals.size(); ++i) {
         const auto& g = m.globals[i];
         if (g.zero || !glob_live[i]) continue;
@@ -345,6 +386,11 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             {"__const", con.addr, con_const_size, off_of(con.addr), 3},
             {"__mod_init_func", mod_init_addr, 8, off_of(mod_init_addr), 3, 0x9}
         };
+        if (has_fini) {
+            segs.back().sections.push_back(
+                {"__mod_term_func", mod_term_addr, 8, off_of(mod_term_addr), 3, 0xa}
+            );
+        }
     } else {
         segs.back().sections = {{"__const", con.addr, con.data.size(), off_of(con.addr), 3}};
     }
@@ -394,7 +440,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         append_shown_name(shown, name);
         symbol(shown, 0x0e, section, 0, addr), ++n_local;
     };
-    const u8 InText = 1, InTextConst = 3, InDataConst = 4, InData = img.shared ? 6 : 5, InBss = img.shared ? 7 : 6;
+    const u8 InText = 1, InTextConst = 3, InDataConst = 4,
+             InData = img.shared ? (has_fini ? 7 : 6) : 5,
+             InBss = img.shared ? (has_fini ? 8 : 7) : 6;
     if (img.debug || img.symbols || debug_env().syms)
         for (const Function* f : m.funcs)
             if (f->text_pos >= 0) local(f->name, InText, text_addr + u64(f->text_pos));
@@ -466,7 +514,6 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         exports_off = exports.empty() ? 0 : blob(exports),
         sym_off = blob(symbols), str_off = blob(strings);
     file.append((16 - file.size() % 16) % 16, '\0');
-    String ident(StringView(path).substr(StringView(path).rfind('/') + 1));
     usize sign_off = file.size(), sign_size = signature_size(sign_off, ident);
     link.size = sign_off + sign_size - link.off, link.vm_size = round_page(link.size);
     segs.push_back(std::move(link));
@@ -523,7 +570,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     id[6] = u8((id[6] & 0x0F) | 0x40),
     id[8] = u8((id[8] & 0x3F) | 0x80);
     file.replace(uuid, 16, reinterpret_cast<const char*>(id.data()), 16);
-    hash_page(0);
+    usize uuid_p0 = uuid / sign_page, uuid_p1 = (uuid + 15) / sign_page;
+    hash_page(uuid_p0);
+    if (uuid_p1 != uuid_p0) hash_page(uuid_p1);
     String sign = signature(file, ident, con.addr - image_base, hashes);
     sign.resize(sign_size, '\0');
     write_output_file(path, {file, sign}, true);

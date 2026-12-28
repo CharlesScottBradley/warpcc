@@ -79,6 +79,26 @@ Program Parser::run() {
                 while (r->link) r = r->link;
                 if (!r->body) f->link = nullptr, r->link = f;
             }
+    if (parse_setup.emit_jit_blob && !user_malloc_) {
+        user_malloc_ = true;
+        auto bind_wjit_rt = [&](const char* fn_name, const char* host_sym) {
+            if (Func* rf = runtime_func(fn_name); rf && !rf->user_def) {
+                rf->body = nullptr;
+                rf->lazy = false;
+                prog_.host_names[rf][0] = interner().intern("__warpcc_rt") + 1;
+                prog_.host_names[rf][1] = interner().intern(host_sym) + 1;
+            }
+        };
+        bind_wjit_rt("malloc", "malloc");
+        bind_wjit_rt("realloc", "realloc");
+        bind_wjit_rt("free", "free");
+        bind_wjit_rt("__warpcc_jit_aligned_alloc", "__warpcc_jit_aligned_alloc");
+        if (runtime_func("__ftl_wjit_aligned")) {
+            Func* wa = rt("__ftl_wjit_aligned");
+            if (Func* fa = runtime_func("__ftl_aligned"); fa && !fa->link && !fa->user_def) fa->link = wa;
+            if (Func* ua = runtime_func("__ftl_um_aligned"); ua && !ua->link && !ua->user_def) ua->link = wa;
+        }
+    }
     if (user_malloc_ && runtime_func("__ftl_um_all"))
         for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
                  {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"}, {"alloc_exc", "alloc_exc"},
@@ -102,8 +122,38 @@ Program Parser::run() {
     if (stack_protector)
         for (const char* f : {"__ftl_ssp_init", "__stack_chk_fail"}) prog_.roots.push_back(rt(f));
     drain_lazy();
-    if constexpr (target_os_linux) {
-        bool linux_dyn = parse_setup.shared || parse_setup.dyn_linux
+    if (parse_setup.emit_jit_blob) {
+        auto bind_wjit_rt = [&](const char* fn_name, const char* host_sym) {
+            if (Func* rf = runtime_func(fn_name); rf && !rf->user_def) {
+                rf->body = nullptr;
+                rf->lazy = false;
+                prog_.host_names[rf][0] = interner().intern("__warpcc_rt") + 1;
+                prog_.host_names[rf][1] = interner().intern(host_sym) + 1;
+            }
+        };
+        bind_wjit_rt("__warpcc_jit_tls_get", "__warpcc_jit_tls_get");
+        bind_wjit_rt("__warpcc_jit_environ", "__warpcc_jit_environ");
+        if constexpr (target_os_linux) {
+            bind_wjit_rt("__warpcc_jit_thread_spawn", "__warpcc_jit_thread_spawn");
+            bind_wjit_rt("__warpcc_jit_thread_exit", "__warpcc_jit_thread_exit");
+            if (Func* tc = runtime_func("__ftl_thread_create"); tc && tc->referenced) {
+                if (runtime_func("__ftl_wjit_thread_tramp")) {
+                    Func* tt = rt("__ftl_wjit_thread_tramp");
+                    prog_.roots.push_back(tt);
+                    prog_.host_names[tt][2] = interner().intern("__ftl_wjit_thread_tramp") + 1;
+                }
+            }
+        }
+        if (Func* f = runtime_func("__ftl_wjit_tls_get")) prog_.roots.push_back(rt("__ftl_wjit_tls_get"));
+        if (Func* f = runtime_func("__ftl_wjit_init_env")) prog_.roots.push_back(rt("__ftl_wjit_init_env"));
+        if (Func* f = runtime_func("__ftl_wjit_fini")) prog_.roots.push_back(rt("__ftl_wjit_fini"));
+        drain_lazy();
+    } else if (parse_setup.shared) {
+        if (hook(HookId::rt_shared_tls_get)) prog_.roots.push_back(rt(HookId::rt_shared_tls_get));
+        if (runtime_func("__ftl_shared_fini")) prog_.roots.push_back(rt("__ftl_shared_fini"));
+        drain_lazy();
+    } else if constexpr (target_os_linux) {
+        bool linux_dyn = parse_setup.dyn_linux
             || any_of(prog_.funcs, [](const Func* f) {
                    return !f->body && f->referenced && target_host_function(interner().name(f->name));
                });
@@ -215,6 +265,7 @@ Program Parser::run() {
     Vec<Stmt*> dtor_regs;
     for (auto [f, dtor, prio] : init_fns_) {
         while (f->link) f = f->link;
+        prog_.init_fns.push_back(f);
         if (!f->body && !f->lazy) continue;
         Override in_init(fn_, global_init_func());
         usize at = global_init_->body->list().size();

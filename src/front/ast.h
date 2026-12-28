@@ -800,6 +800,7 @@ struct Program {
     UnorderedMap<u32, u16> rt_fn_attrs;
     Func* main = nullptr;
     Func* global_init = nullptr;
+    Vec<Func*> init_fns;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
     Vec<Pair<const Var*, String>> host_data_exports;

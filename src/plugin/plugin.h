@@ -327,7 +327,8 @@ struct List {
     const Plugin* operator[](usize i) const { return b[i]; }
 };
 
-inline List all() { return {registry, registry_count}; }
+inline bool plugins_disabled = false;
+inline List all() { return plugins_disabled ? List{registry, 0} : List{registry, registry_count}; }
 const Plugin& template_strings();
 const Plugin* find_literal(StringView tag);
 bool iequal(StringView a, StringView b);

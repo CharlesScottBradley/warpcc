@@ -60,8 +60,17 @@ inline Vec<String> split_comma(StringView s) {
     int depth = 0;
     usize start = 0;
     for (usize p = 0; p < s.size(); ++p) {
-        if (s[p] == '(' || s[p] == '[' || s[p] == '<') ++depth;
-        else if (s[p] == ')' || s[p] == ']' || s[p] == '>') --depth;
+        if (s[p] == '"' || s[p] == '\'') {
+            char q = s[p++];
+            while (p < s.size()) {
+                if (s[p] == '\\' && p + 1 < s.size()) p += 2;
+                else if (s[p] == q) break;
+                else ++p;
+            }
+            continue;
+        }
+        if (s[p] == '(' || s[p] == '[' || s[p] == '{') ++depth;
+        else if ((s[p] == ')' || s[p] == ']' || s[p] == '}') && depth > 0) --depth;
         else if (s[p] == ',' && depth == 0) {
             String t = trim(s.substr(start, p - start));
             if (!t.empty()) out.push_back(std::move(t));
@@ -71,12 +80,6 @@ inline Vec<String> split_comma(StringView s) {
     String t = trim(s.substr(start));
     if (!t.empty()) out.push_back(std::move(t));
     return out;
-}
-
-inline u32 hash_slot(StringView name) {
-    u32 h = 2166136261u;
-    for (char c : name) h = (h ^ u8(c)) * 16777619u;
-    return h % 60u;
 }
 
 struct Reduction {
@@ -189,33 +192,58 @@ inline String red_combine_stmt(const String& op, const String& orig, const Strin
     return orig + " += " + local + ";";
 }
 
-inline String emit_private_decls(const Clauses& cl, u32 id) {
+inline bool in_name_list(const Vec<String>& v, const String& s) {
+    for (const String& x : v) if (x == s) return true;
+    return false;
+}
+
+inline bool has_fp_lp_overlap(const Clauses& cl) {
+    for (const String& v : cl.firstprivates)
+        if (in_name_list(cl.lastprivates, v)) return true;
+    return false;
+}
+
+inline String emit_firstprivate_snapshots(const Clauses& cl, u32 id) {
     String out;
     String sid = std::to_string(id);
-    auto in_list = [](const Vec<String>& v, const String& s) {
-        for (const String& x : v) if (x == s) return true;
-        return false;
-    };
+    for (usize k = 0; k < cl.firstprivates.size(); ++k) {
+        const String& v = cl.firstprivates[k];
+        String suf = sid + "_" + std::to_string(k);
+        out += "const auto __omp_fpsnap_" + suf + " = " + v + "; ";
+    }
+    return out;
+}
+
+inline String emit_private_decls(const Clauses& cl, u32 id, bool use_fp_snapshots = false) {
+    String out;
+    String sid = std::to_string(id);
     for (usize k = 0; k < cl.privates.size(); ++k) {
         const String& v = cl.privates[k];
-        String tag = "__omp_p" + sid + "_" + std::to_string(k);
-        out += "auto " + tag + " = " + v + "; decltype(" + tag + ") " + v + "{}; (void)" + tag + "; ";
+        String suf = sid + "_" + std::to_string(k);
+        out += "using __omp_pty_" + suf + " = ::__warp_omp::remove_cvref_t<decltype(" + v + ")>; __omp_pty_" + suf
+            + " " + v + "{}; ";
     }
     for (usize k = 0; k < cl.firstprivates.size(); ++k) {
         const String& v = cl.firstprivates[k];
         String suf = sid + "_" + std::to_string(k);
-        if (in_list(cl.lastprivates, v)) {
+        if (in_name_list(cl.lastprivates, v)) {
             out += "auto& __omp_lpo_" + sid + "_" + v + " = " + v + "; ";
         }
-        String tag = "__omp_fp" + suf;
-        out += "auto " + tag + " = " + v + "; auto " + v + " = " + tag + "; ";
+        if (use_fp_snapshots) {
+            out += "::__warp_omp::remove_cvref_t<decltype(__omp_fpsnap_" + suf + ")> " + v + " = __omp_fpsnap_" + suf
+                + "; ";
+        } else {
+            String tag = "__omp_fp" + suf;
+            out += "auto " + tag + " = " + v + "; auto " + v + " = " + tag + "; ";
+        }
     }
     for (usize k = 0; k < cl.lastprivates.size(); ++k) {
         const String& v = cl.lastprivates[k];
-        if (in_list(cl.firstprivates, v)) continue;
+        if (in_name_list(cl.firstprivates, v)) continue;
         String suf = sid + "_" + std::to_string(k);
-        out += "auto& __omp_lpo_" + sid + "_" + v + " = " + v + "; auto __omp_lpt_" + suf + " = __omp_lpo_" + sid + "_"
-            + v + "; decltype(__omp_lpt_" + suf + ") " + v + "{}; (void)__omp_lpt_" + suf + "; ";
+        out += "auto& __omp_lpo_" + sid + "_" + v + " = " + v + "; using __omp_lpty_" + suf
+            + " = ::__warp_omp::remove_cvref_t<decltype(__omp_lpo_" + sid + "_" + v + ")>; __omp_lpty_" + suf + " " + v
+            + "{}; ";
     }
     return out;
 }
@@ -236,10 +264,9 @@ inline String emit_red_prolog(const Clauses& cl, u32 id) {
         const auto& r = cl.reductions[k];
         String suf = sid + "_" + std::to_string(k);
         String orig = "__omp_ro_" + suf;
-        String tmp = "__omp_rt_" + suf;
         String ty = "__omp_rty_" + suf;
-        out += "auto& " + orig + " = " + r.var + "; auto " + tmp + " = " + orig + "; using " + ty + " = decltype("
-            + tmp + "); (void)" + tmp + "; " + ty + " " + r.var + " = " + red_identity_expr(r.op, ty) + "; ";
+        out += "auto& " + orig + " = " + r.var + "; using " + ty + " = ::__warp_omp::remove_cvref_t<decltype(" + orig
+            + ")>; " + ty + " " + r.var + " = " + red_identity_expr(r.op, ty) + "; ";
     }
     return out;
 }
@@ -261,14 +288,14 @@ struct ForLoopTok {
     TokRange decl_type;
     TokRange lo;
     TokRange hi;
-    TokRange step_expr;
+    Vec<Pair<bool, TokRange>> step_terms;
     TokRange body;
     String var_name;
-    String cmp;
     usize end_pos = 0;
     u32 var_sym = 0;
-    i32 step_const = 0; // +1 or -1 when step_expr is empty
-    bool step_neg = false;
+    i32 step_const = 0; // +1 or -1 when step_terms is empty
+    i32 cmp_code = 0; // 0:<, 1:<=, 2:>, 3:>=, 4:!=
+    u8 init_kind = 0; // 0: =, 1: {...}, 2: (...)
     bool ok = false;
     u8 pad_[2] = {};
 };
@@ -323,6 +350,13 @@ struct Rewriter {
 
     usize extract_stmt(usize p, usize end) const {
         if (p >= end) return p;
+        // Skip leading C++23 [[...]] attributes attached to statements
+        while (p + 1 < end && toks[p].kind == Tok::LBrack && toks[p + 1].kind == Tok::LBrack) {
+            usize q = match_delim(p, end, Tok::LBrack, Tok::RBrack);
+            if (q <= p) break;
+            p = q;
+        }
+        if (p >= end) return p;
         StringView inner_omp;
         if (is_omp_pragma(p, end, &inner_omp)) {
             if (is_standalone_dir(inner_omp)) return p + 4;
@@ -331,12 +365,36 @@ struct Rewriter {
         Tok k = toks[p].kind;
         if (k == Tok::LBrace) return match_delim(p, end, Tok::LBrace, Tok::RBrace);
         if (k == Tok::KwFor || k == Tok::KwWhile || k == Tok::KwSwitch || k == Tok::KwIf) {
-            if (p + 1 < end && toks[p + 1].kind == Tok::LParen) {
-                usize q = match_delim(p + 1, end, Tok::LParen, Tok::RParen);
+            usize cond_p = p + 1;
+            if (k == Tok::KwIf && cond_p < end) {
+                if (toks[cond_p].kind == Tok::KwConstexpr) {
+                    ++cond_p;
+                } else if (toks[cond_p].kind == Tok::Bang && cond_p + 1 < end
+                           && toks[cond_p + 1].kind == Tok::Ident && toks[cond_p + 1].sym == S_consteval) {
+                    usize q = extract_stmt(cond_p + 2, end);
+                    if (q < end && toks[q].kind == Tok::KwElse) q = extract_stmt(q + 1, end);
+                    return q;
+                } else if (toks[cond_p].kind == Tok::Ident && toks[cond_p].sym == S_consteval) {
+                    usize q = extract_stmt(cond_p + 1, end);
+                    if (q < end && toks[q].kind == Tok::KwElse) q = extract_stmt(q + 1, end);
+                    return q;
+                }
+            }
+            if (cond_p < end && toks[cond_p].kind == Tok::LParen) {
+                usize q = match_delim(cond_p, end, Tok::LParen, Tok::RParen);
                 q = extract_stmt(q, end);
                 if (k == Tok::KwIf && q < end && toks[q].kind == Tok::KwElse) q = extract_stmt(q + 1, end);
                 return q;
             }
+        }
+        if (k == Tok::Ident && toks[p].sym == S_try && p + 1 < end && toks[p + 1].kind == Tok::LBrace) {
+            usize q = match_delim(p + 1, end, Tok::LBrace, Tok::RBrace);
+            while (q < end && toks[q].kind == Tok::Ident && toks[q].sym == S_catch) {
+                ++q;
+                if (q < end && toks[q].kind == Tok::LParen) q = match_delim(q, end, Tok::LParen, Tok::RParen);
+                if (q < end && toks[q].kind == Tok::LBrace) q = match_delim(q, end, Tok::LBrace, Tok::RBrace);
+            }
+            return q;
         }
         if (k == Tok::KwDo) {
             usize q = extract_stmt(p + 1, end);
@@ -397,6 +455,54 @@ struct Rewriter {
         return r.end;
     }
 
+    static bool can_end_expr(Tok t) {
+        return t == Tok::Ident || t == Tok::IntLit || t == Tok::FloatLit || t == Tok::CharLit
+            || t == Tok::StrLit || t == Tok::PPNumber || t == Tok::RParen || t == Tok::RBrack
+            || t == Tok::RBrace || t == Tok::PlusPlus || t == Tok::MinusMinus
+            || t == Tok::KwTrue || t == Tok::KwFalse || t == Tok::KwNullptr;
+    }
+
+    static int bin_prec(Tok t) {
+        switch (t) {
+            case Tok::Star:
+            case Tok::Slash:
+            case Tok::Percent: return 13;
+            case Tok::Plus:
+            case Tok::Minus: return 12;
+            case Tok::Shl:
+            case Tok::Shr: return 11;
+            case Tok::Lt:
+            case Tok::Le:
+            case Tok::Gt:
+            case Tok::Ge: return 9;
+            case Tok::EqEq:
+            case Tok::Ne: return 8;
+            case Tok::Amp: return 7;
+            case Tok::Caret: return 6;
+            case Tok::Pipe: return 5;
+            case Tok::AmpAmp: return 4;
+            case Tok::PipePipe: return 3;
+            case Tok::Question:
+            case Tok::Colon: return 2;
+            case Tok::Comma: return 1;
+            default: return 100;
+        }
+    }
+
+    usize find_matching_open_for_end(TokRange r, Tok open_k, Tok close_k) const {
+        if (r.empty() || toks[r.end - 1].kind != close_k) return r.end;
+        int depth = 0;
+        for (usize i = r.beg; i < r.end; ++i) {
+            if (toks[i].kind == open_k) {
+                if (depth == 0 && match_delim(i, r.end, open_k, close_k) == r.end) return i;
+                ++depth;
+            } else if (toks[i].kind == close_k && depth > 0) {
+                --depth;
+            }
+        }
+        return r.end;
+    }
+
     ForLoopTok parse_for_loop(usize p, usize end) const {
         ForLoopTok fl;
         if (p + 2 >= end || toks[p].kind != Tok::KwFor || toks[p + 1].kind != Tok::LParen) return fl;
@@ -410,44 +516,63 @@ struct Rewriter {
         if (s2 >= hdr.end) return fl;
         TokRange init{hdr.beg, s1}, cond{s1 + 1, s2}, step{s2 + 1, hdr.end};
 
-        // 1. init: [decl_type] var = lo
+        // 1. init: [decl_type] var = lo  |  decl_type var{lo}  |  decl_type var(lo)
         usize eq = find_top_tok(init, Tok::Assign);
-        if (eq >= init.end || eq == init.beg || toks[eq - 1].kind != Tok::Ident) return fl;
-        fl.var_sym = toks[eq - 1].sym;
-        fl.var_name = String(interner().name(fl.var_sym));
-        fl.decl_type = {init.beg, eq - 1};
-        fl.lo = {eq + 1, init.end};
-        if (fl.lo.empty()) return fl;
+        if (eq < init.end && eq > init.beg && toks[eq - 1].kind == Tok::Ident) {
+            fl.var_sym = toks[eq - 1].sym;
+            fl.var_name = String(interner().name(fl.var_sym));
+            fl.decl_type = {init.beg, eq - 1};
+            fl.lo = {eq + 1, init.end};
+            fl.init_kind = 0;
+            if (fl.lo.empty()) return fl;
+        } else if (usize lb = find_matching_open_for_end(init, Tok::LBrace, Tok::RBrace);
+                   lb < init.end && lb >= init.beg + 2 && toks[lb - 1].kind == Tok::Ident) {
+            fl.var_sym = toks[lb - 1].sym;
+            fl.var_name = String(interner().name(fl.var_sym));
+            fl.decl_type = {init.beg, lb - 1};
+            fl.lo = {lb + 1, init.end - 1};
+            fl.init_kind = 1;
+        } else if (usize lp = find_matching_open_for_end(init, Tok::LParen, Tok::RParen);
+                   lp < init.end && lp >= init.beg + 2 && toks[lp - 1].kind == Tok::Ident) {
+            fl.var_sym = toks[lp - 1].sym;
+            fl.var_name = String(interner().name(fl.var_sym));
+            fl.decl_type = {init.beg, lp - 1};
+            fl.lo = {lp + 1, init.end - 1};
+            fl.init_kind = 2;
+            if (fl.lo.empty()) return fl;
+        } else {
+            return fl;
+        }
 
-        // 2. cond: var <op> hi (or hi <op> var)
+        // 2. cond: var <op> hi (or hi <op> var), skipping template '<'/'>' such as static_cast<int>(10) > i
+        cond = strip_parens(cond);
+        auto is_var = [&](TokRange r) { return r.size() == 1 && toks[r.beg].kind == Tok::Ident && toks[r.beg].sym == fl.var_sym; };
         int depth = 0;
-        usize op_at = cond.end;
+        bool matched_cond = false;
         for (usize i = cond.beg; i < cond.end; ++i) {
             Tok tk = toks[i].kind;
             if (opens(tk)) ++depth;
             else if (closes(tk) && depth > 0) --depth;
             else if (depth == 0 && (tk == Tok::Lt || tk == Tok::Le || tk == Tok::Gt || tk == Tok::Ge || tk == Tok::Ne)) {
-                op_at = i;
-                break;
+                TokRange clhs = strip_parens({cond.beg, i});
+                TokRange crhs = strip_parens({i + 1, cond.end});
+                if (is_var(clhs) && !crhs.empty()) {
+                    fl.hi = crhs;
+                    fl.cmp_code = tk == Tok::Lt ? 0 : tk == Tok::Le ? 1 : tk == Tok::Gt ? 2 : tk == Tok::Ge ? 3 : 4;
+                    matched_cond = true;
+                    break;
+                }
+                if (is_var(crhs) && !clhs.empty()) {
+                    fl.hi = clhs;
+                    fl.cmp_code = tk == Tok::Lt ? 2 : tk == Tok::Le ? 3 : tk == Tok::Gt ? 0 : tk == Tok::Ge ? 1 : 4;
+                    matched_cond = true;
+                    break;
+                }
             }
         }
-        if (op_at >= cond.end) return fl;
-        TokRange clhs = strip_parens({cond.beg, op_at});
-        TokRange crhs = strip_parens({op_at + 1, cond.end});
-        auto is_var = [&](TokRange r) { return r.size() == 1 && toks[r.beg].kind == Tok::Ident && toks[r.beg].sym == fl.var_sym; };
-        Tok cmp_tk = toks[op_at].kind;
-        if (is_var(clhs)) {
-            fl.hi = crhs;
-            fl.cmp = cmp_tk == Tok::Lt ? "<" : cmp_tk == Tok::Le ? "<=" : cmp_tk == Tok::Gt ? ">" : cmp_tk == Tok::Ge ? ">=" : "!=";
-        } else if (is_var(crhs)) {
-            fl.hi = clhs;
-            fl.cmp = cmp_tk == Tok::Lt ? ">" : cmp_tk == Tok::Le ? ">=" : cmp_tk == Tok::Gt ? "<" : cmp_tk == Tok::Ge ? "<=" : "!=";
-        } else {
-            return fl;
-        }
-        if (fl.hi.empty()) return fl;
+        if (!matched_cond || fl.hi.empty()) return fl;
 
-        // 3. step: ++v, v++, --v, v--, v += e, v -= e, v = v + e, v = e + v, v = v - e
+        // 3. step: ++v, v++, --v, v--, v += e, v -= e, v = a + b + v - c ...
         step = strip_parens(step);
         if (step.size() == 2 && ((toks[step.beg].kind == Tok::PlusPlus && is_var({step.beg + 1, step.end}))
                                  || (is_var({step.beg, step.beg + 1}) && toks[step.beg + 1].kind == Tok::PlusPlus))) {
@@ -457,27 +582,51 @@ struct Rewriter {
                        || (is_var({step.beg, step.beg + 1}) && toks[step.beg + 1].kind == Tok::MinusMinus))) {
             fl.step_const = -1;
         } else if (usize pe = find_top_tok(step, Tok::PlusEq); pe < step.end && is_var(strip_parens({step.beg, pe}))) {
-            fl.step_expr = {pe + 1, step.end};
+            TokRange e = strip_parens({pe + 1, step.end});
+            if (e.empty()) return fl;
+            fl.step_terms.push_back({false, e});
         } else if (usize me = find_top_tok(step, Tok::MinusEq); me < step.end && is_var(strip_parens({step.beg, me}))) {
-            fl.step_expr = {me + 1, step.end};
-            fl.step_neg = true;
+            TokRange e = strip_parens({me + 1, step.end});
+            if (e.empty()) return fl;
+            fl.step_terms.push_back({true, e});
         } else if (usize ae = find_top_tok(step, Tok::Assign); ae < step.end && is_var(strip_parens({step.beg, ae}))) {
             TokRange rhs = strip_parens({ae + 1, step.end});
-            if (usize pl = find_top_tok(rhs, Tok::Plus); pl < rhs.end) {
-                TokRange a = strip_parens({rhs.beg, pl}), b = strip_parens({pl + 1, rhs.end});
-                if (is_var(a)) fl.step_expr = b;
-                else if (is_var(b)) fl.step_expr = a;
-                else return fl;
-            } else if (usize mi = find_top_tok(rhs, Tok::Minus); mi < rhs.end && is_var(strip_parens({rhs.beg, mi}))) {
-                fl.step_expr = {mi + 1, rhs.end};
-                fl.step_neg = true;
-            } else {
-                return fl;
+            if (rhs.empty()) return fl;
+            // Split top-level binary '+' / '-' additive terms preserving exact signs
+            Vec<Pair<bool, TokRange>> terms;
+            usize t0 = rhs.beg;
+            bool cur_neg = false;
+            int d2 = 0;
+            for (usize i = rhs.beg; i < rhs.end; ++i) {
+                Tok tk = toks[i].kind;
+                if (opens(tk)) ++d2;
+                else if (closes(tk) && d2 > 0) --d2;
+                else if (d2 == 0 && (tk == Tok::Plus || tk == Tok::Minus) && i > t0 && can_end_expr(toks[i - 1].kind)) {
+                    TokRange term = strip_parens({t0, i});
+                    if (term.empty()) return fl;
+                    terms.push_back({cur_neg, term});
+                    cur_neg = (tk == Tok::Minus);
+                    t0 = i + 1;
+                }
             }
+            TokRange last_term = strip_parens({t0, rhs.end});
+            if (last_term.empty()) return fl;
+            terms.push_back({cur_neg, last_term});
+
+            int var_hits = 0;
+            for (const auto& [is_neg, tr] : terms) {
+                if (is_var(tr)) {
+                    if (is_neg) return fl; // e.g. i = 10 - i is not canonical
+                    ++var_hits;
+                } else {
+                    fl.step_terms.push_back({is_neg, tr});
+                }
+            }
+            if (var_hits != 1 || fl.step_terms.empty()) return fl;
         } else {
             return fl;
         }
-        if (fl.step_const == 0 && fl.step_expr.empty()) return fl;
+        if (fl.step_const == 0 && fl.step_terms.empty()) return fl;
 
         usize body_end = extract_stmt(hdr_end, end);
         fl.body = {hdr_end, body_end};
@@ -489,13 +638,17 @@ struct Rewriter {
     void emit_loop_step_expr(const ForLoopTok& fl, SrcLoc loc, Vec<Token>& dst) {
         if (fl.step_const != 0) {
             code(fl.step_const > 0 ? "1L" : "-1L", loc, dst);
-        } else if (fl.step_neg) {
-            code("-(long)(", loc, dst);
-            copy_raw(fl.step_expr, dst);
+        } else if (fl.step_terms.size() == 1) {
+            code(fl.step_terms[0].first ? "-(long)(" : "(long)(", loc, dst);
+            copy_raw(fl.step_terms[0].second, dst);
             code(")", loc, dst);
         } else {
-            code("(long)(", loc, dst);
-            copy_raw(fl.step_expr, dst);
+            code("(0L", loc, dst);
+            for (const auto& [is_neg, tr] : fl.step_terms) {
+                code(is_neg ? " - (long)(" : " + (long)(", loc, dst);
+                copy_raw(tr, dst);
+                code(")", loc, dst);
+            }
             code(")", loc, dst);
         }
     }
@@ -507,34 +660,41 @@ struct Rewriter {
         String n_tot = "__omp_n_" + s;
 
         code("{ ", loc, dst);
+        if (own_parallel && !cl.firstprivates.empty()) {
+            code(emit_firstprivate_snapshots(cl, id), loc, dst);
+        }
         for (usize d = 0; d < nd; ++d) {
             const ForLoopTok& fl = loops[d];
             String ds = s + "_" + std::to_string(d);
             String lo_v = "__omp_lo_" + ds, hi_v = "__omp_hi_" + ds, st_v = "__omp_st_" + ds, n_v = "__omp_nd_" + ds;
-            code("long " + lo_v + " = (long)(", loc, dst);
-            copy_raw(fl.lo, dst);
-            code("); long " + hi_v + " = (long)(", loc, dst);
+            String vty = "__omp_vty_" + ds;
+            if (fl.decl_type.empty()) {
+                code("::__warp_omp::remove_cvref_t<decltype(" + fl.var_name + ")> " + lo_v + " = (", loc, dst);
+                copy_raw(fl.lo, dst);
+                code("); ", loc, dst);
+            } else if (fl.init_kind == 1) {
+                copy_raw(fl.decl_type, dst);
+                code(" " + lo_v + "{", loc, dst);
+                copy_raw(fl.lo, dst);
+                code("}; ", loc, dst);
+            } else if (fl.init_kind == 2) {
+                copy_raw(fl.decl_type, dst);
+                code(" " + lo_v + "(", loc, dst);
+                copy_raw(fl.lo, dst);
+                code("); ", loc, dst);
+            } else {
+                copy_raw(fl.decl_type, dst);
+                code(" " + lo_v + " = (", loc, dst);
+                copy_raw(fl.lo, dst);
+                code("); ", loc, dst);
+            }
+            code("using " + vty + " = ::__warp_omp::remove_cvref_t<decltype(" + lo_v + ")>; auto " + hi_v + " = (",
+                 loc, dst);
             copy_raw(fl.hi, dst);
             code("); long " + st_v + " = ", loc, dst);
             emit_loop_step_expr(fl, loc, dst);
-            code("; long " + n_v + " = 0; ", loc, dst);
-            if (fl.cmp == "<") {
-                code("if (" + st_v + " > 0 && " + hi_v + " > " + lo_v + ") " + n_v + " = (" + hi_v + " - " + lo_v + " + "
-                     + st_v + " - 1) / " + st_v + "; ", loc, dst);
-            } else if (fl.cmp == "<=") {
-                code("if (" + st_v + " > 0 && " + hi_v + " >= " + lo_v + ") " + n_v + " = (" + hi_v + " - " + lo_v + ") / "
-                     + st_v + " + 1; ", loc, dst);
-            } else if (fl.cmp == ">") {
-                code("if (" + st_v + " < 0 && " + lo_v + " > " + hi_v + ") " + n_v + " = (" + lo_v + " - " + hi_v + " + (-"
-                     + st_v + ") - 1) / (-" + st_v + "); ", loc, dst);
-            } else if (fl.cmp == ">=") {
-                code("if (" + st_v + " < 0 && " + lo_v + " >= " + hi_v + ") " + n_v + " = (" + lo_v + " - " + hi_v
-                     + ") / (-" + st_v + ") + 1; ", loc, dst);
-            } else {
-                code("if (" + st_v + " > 0 && " + hi_v + " > " + lo_v + ") " + n_v + " = (" + hi_v + " - " + lo_v + " + "
-                     + st_v + " - 1) / " + st_v + "; else if (" + st_v + " < 0 && " + lo_v + " > " + hi_v + ") " + n_v
-                     + " = (" + lo_v + " - " + hi_v + " + (-" + st_v + ") - 1) / (-" + st_v + "); ", loc, dst);
-            }
+            code("; long " + n_v + " = ::__warp_omp::loop_count<" + std::to_string(fl.cmp_code) + ">(" + lo_v + ", "
+                 + hi_v + ", " + st_v + "); ", loc, dst);
         }
         // Compute total iterations & strides for collapse
         if (nd == 1) {
@@ -552,25 +712,23 @@ struct Rewriter {
         Vec<Token> body_toks;
         rewrite_range(loops.back().body.beg, loops.back().body.end, body_toks);
 
+        auto emit_loop_var = [&](const ForLoopTok& fl, const String& ds, const String& idx_var) {
+            String vty = "__omp_vty_" + ds;
+            String adv = "::__warp_omp::loop_advance(__omp_lo_" + ds + ", " + idx_var + ", __omp_st_" + ds + ")";
+            if (fl.decl_type.empty() && in_name_list(cl.lastprivates, fl.var_name)) {
+                code(fl.var_name + " = " + adv + "; ", loc, dst);
+            } else {
+                code(vty + " " + fl.var_name + " = " + adv + "; (void)" + fl.var_name + "; ", loc, dst);
+            }
+        };
+
         auto emit_iter_body = [&](const String& k_var) {
             if (nd == 1) {
-                const ForLoopTok& fl = loops[0];
-                String ds = s + "_0";
-                if (fl.decl_type.empty()) {
-                    code("decltype(" + fl.var_name + ") " + fl.var_name + " = (decltype(" + fl.var_name + "))(__omp_lo_"
-                         + ds + " + " + k_var + " * __omp_st_" + ds + "); (void)" + fl.var_name + "; ", loc, dst);
-                } else {
-                    copy_raw(fl.decl_type, dst);
-                    code(" " + fl.var_name + " = (", loc, dst);
-                    copy_raw(fl.decl_type, dst);
-                    code(")(__omp_lo_" + ds + " + " + k_var + " * __omp_st_" + ds + "); (void)" + fl.var_name + "; ",
-                         loc, dst);
-                }
+                emit_loop_var(loops[0], s + "_0", k_var);
             } else {
                 String rem_v = "__omp_crem_" + s;
                 code("long " + rem_v + " = " + k_var + "; ", loc, dst);
                 for (usize d = 0; d < nd; ++d) {
-                    const ForLoopTok& fl = loops[d];
                     String ds = s + "_" + std::to_string(d);
                     String kd = "__omp_kd_" + ds;
                     if (d + 1 < nd) {
@@ -579,87 +737,76 @@ struct Rewriter {
                     } else {
                         code("long " + kd + " = " + rem_v + "; ", loc, dst);
                     }
-                    if (fl.decl_type.empty()) {
-                        code("decltype(" + fl.var_name + ") " + fl.var_name + " = (decltype(" + fl.var_name
-                             + "))(__omp_lo_" + ds + " + " + kd + " * __omp_st_" + ds + "); (void)" + fl.var_name
-                             + "; ", loc, dst);
-                    } else {
-                        copy_raw(fl.decl_type, dst);
-                        code(" " + fl.var_name + " = (", loc, dst);
-                        copy_raw(fl.decl_type, dst);
-                        code(")(__omp_lo_" + ds + " + " + kd + " * __omp_st_" + ds + "); (void)" + fl.var_name + "; ",
-                             loc, dst);
-                    }
+                    emit_loop_var(loops[d], ds, kd);
                 }
             }
-            dst.insert(dst.end(), body_toks.begin(), body_toks.end());
             if (!cl.lastprivates.empty()) {
-                code(" if (" + k_var + " == " + n_tot + " - 1) { " + emit_lastprivate_copyback(cl, id) + " } ", loc, dst);
+                code("auto __omp_lpg_" + s + " = ::__warp_omp::make_scope_exit(" + k_var + " == " + n_tot
+                     + " - 1, [&]() { " + emit_lastprivate_copyback(cl, id) + " }); ", loc, dst);
             }
+            dst.insert(dst.end(), body_toks.begin(), body_toks.end());
         };
 
         auto emit_workshare = [&] {
-            code(emit_private_decls(cl, id), loc, dst);
+            code(emit_private_decls(cl, id, own_parallel), loc, dst);
+            if (!own_parallel && has_fp_lp_overlap(cl)) {
+                code("::__warp_omp_barrier(); ", loc, dst);
+            }
             code(emit_red_prolog(cl, id), loc, dst);
             String k_var = "__omp_k_" + s;
             String chunk_expr = cl.sched_chunk.empty() ? "1L" : ("(long)(" + cl.sched_chunk + ")");
 
             if (cl.sched_kind == "runtime") {
-                code("auto __omp_iter_" + s + " = [&](long " + k_var + ") { ", loc, dst);
+                // Unified loop with NO lambda so `continue;` works natively inside the loop body
+                code("int __omp_rk_" + s + " = 1; long __omp_rc_" + s
+                     + " = 0; ::__warp_omp_get_runtime_sched(&__omp_rk_" + s + ", &__omp_rc_" + s + "); "
+                     + "long* __omp_ctr_" + s + " = (__omp_rk_" + s + " == 2 || __omp_rk_" + s
+                     + " == 3) ? ::__warp_omp_work_slot() : nullptr; long __omp_rstep_" + s + " = 0; for (;;) { "
+                     + "long __omp_k0_" + s + " = 0, __omp_k1_" + s + " = 0; "
+                     + "if (__omp_rk_" + s + " == 2 || __omp_rk_" + s + " == 3) { "
+                     + "long __omp_ch_" + s + " = __omp_rc_" + s + " > 0 ? __omp_rc_" + s + " : 1L; "
+                     + "__omp_k0_" + s + " = ::__warp_omp_sched_next_range(__omp_ctr_" + s + ", " + n_tot
+                     + ", __omp_ch_" + s + ", __omp_rk_" + s + " == 3 ? 1 : 0, __omp_nth, &__omp_k1_" + s + "); "
+                     + "if (__omp_k0_" + s + " >= " + n_tot + ") break; } "
+                     + "else if (__omp_rc_" + s + " > 0) { "
+                     + "long __omp_ch_" + s + " = __omp_rc_" + s + "; "
+                     + "long __omp_blk_" + s + " = __omp_rstep_" + s + " * (long)__omp_nth + (long)__omp_tid; "
+                     + "if (" + n_tot + " <= 0 || __omp_blk_" + s + " > (" + n_tot + " - 1) / __omp_ch_" + s
+                     + ") break; __omp_k0_" + s + " = __omp_blk_" + s + " * __omp_ch_" + s + "; "
+                     + "long __omp_rem_" + s + " = " + n_tot + " - __omp_k0_" + s + "; "
+                     + "__omp_k1_" + s + " = __omp_ch_" + s + " >= __omp_rem_" + s + " ? " + n_tot + " : (__omp_k0_"
+                     + s + " + __omp_ch_" + s + "); ++__omp_rstep_" + s + "; } "
+                     + "else { if (__omp_rstep_" + s + " > 0) break; ++__omp_rstep_" + s + "; "
+                     + "long __omp_base_" + s + " = " + n_tot + " / __omp_nth; long __omp_rem_" + s + " = " + n_tot
+                     + " % __omp_nth; __omp_k0_" + s + " = (long)__omp_tid * __omp_base_" + s
+                     + " + ((long)__omp_tid < __omp_rem_" + s + " ? (long)__omp_tid : __omp_rem_" + s + "); "
+                     + "__omp_k1_" + s + " = __omp_k0_" + s + " + __omp_base_" + s
+                     + " + ((long)__omp_tid < __omp_rem_" + s + " ? 1L : 0L); if (__omp_k0_" + s + " >= __omp_k1_"
+                     + s + ") break; } "
+                     + "for (long " + k_var + " = __omp_k0_" + s + "; " + k_var + " < __omp_k1_" + s + "; ++" + k_var
+                     + ") { ", loc, dst);
                 emit_iter_body(k_var);
-                code(" }; int __omp_rk_" + s + " = 1; long __omp_rc_" + s
-                     + " = 0; ::__warp_omp_get_runtime_sched(&__omp_rk_" + s + ", &__omp_rc_" + s + "); ", loc, dst);
-                code("if (__omp_rk_" + s + " == 2 || __omp_rk_" + s + " == 3) { long* __omp_ctr_" + s
-                     + " = ::__warp_omp_work_slot(); long __omp_ch_" + s + " = __omp_rc_" + s + " > 0 ? __omp_rc_" + s
-                     + " : 1L; int __omp_gd_" + s + " = (__omp_rk_" + s + " == 3); for (;;) { long __omp_k0_" + s
-                     + " = ::__warp_omp_sched_next(__omp_ctr_" + s + ", " + n_tot + ", __omp_ch_" + s + ", __omp_gd_"
-                     + s + ", __omp_nth); if (__omp_k0_" + s + " >= " + n_tot + ") break; long __omp_k1_" + s
-                     + " = __omp_gd_" + s + " ? (__omp_k0_" + s + " + ((" + n_tot + " - __omp_k0_" + s
-                     + ") / (2L * __omp_nth))) : (__omp_k0_" + s + " + __omp_ch_" + s + "); if (__omp_k1_" + s
-                     + " < __omp_k0_" + s + " + __omp_ch_" + s + ") __omp_k1_" + s + " = __omp_k0_" + s + " + __omp_ch_"
-                     + s + "; if (__omp_k1_" + s + " > " + n_tot + ") __omp_k1_" + s + " = " + n_tot + "; for (long "
-                     + k_var + " = __omp_k0_" + s + "; " + k_var + " < __omp_k1_" + s + "; ++" + k_var + ") __omp_iter_"
-                     + s + "(" + k_var + "); } } ", loc, dst);
-                code("else if (__omp_rc_" + s + " > 0) { long __omp_ch_" + s + " = __omp_rc_" + s
-                     + "; for (long __omp_b_" + s + " = (long)__omp_tid * __omp_ch_" + s + "; __omp_b_" + s + " < "
-                     + n_tot + "; __omp_b_" + s + " += (long)__omp_nth * __omp_ch_" + s + ") { long __omp_k1_" + s
-                     + " = __omp_b_" + s + " + __omp_ch_" + s + "; if (__omp_k1_" + s + " > " + n_tot + ") __omp_k1_"
-                     + s + " = " + n_tot + "; for (long " + k_var + " = __omp_b_" + s + "; " + k_var + " < __omp_k1_"
-                     + s + "; ++" + k_var + ") __omp_iter_" + s + "(" + k_var + "); } } ", loc, dst);
-                code("else { long __omp_base_" + s + " = " + n_tot + " / __omp_nth; long __omp_rem_" + s + " = " + n_tot
-                     + " % __omp_nth; long __omp_beg_" + s + " = (long)__omp_tid * __omp_base_" + s
-                     + " + ((long)__omp_tid < __omp_rem_" + s + " ? (long)__omp_tid : __omp_rem_" + s
-                     + "); long __omp_end_" + s + " = __omp_beg_" + s + " + __omp_base_" + s
-                     + " + ((long)__omp_tid < __omp_rem_" + s + " ? 1L : 0L); for (long " + k_var + " = __omp_beg_" + s
-                     + "; " + k_var + " < __omp_end_" + s + "; ++" + k_var + ") __omp_iter_" + s + "(" + k_var
-                     + "); } ", loc, dst);
+                code(" } } ", loc, dst);
             } else if (cl.sched_kind == "dynamic" || cl.sched_kind == "guided") {
                 bool guided = cl.sched_kind == "guided";
                 code("long* __omp_ctr_" + s + " = ::__warp_omp_work_slot(); long __omp_ch_" + s + " = " + chunk_expr
-                     + "; if (__omp_ch_" + s + " < 1) __omp_ch_" + s + " = 1; for (;;) { long __omp_k0_" + s
-                     + " = ::__warp_omp_sched_next(__omp_ctr_" + s + ", " + n_tot + ", __omp_ch_" + s + ", "
-                     + (guided ? "1" : "0") + ", __omp_nth); if (__omp_k0_" + s + " >= " + n_tot + ") break; ",
-                     loc, dst);
-                if (guided) {
-                    code("long __omp_k1_" + s + " = __omp_k0_" + s + " + ((" + n_tot + " - __omp_k0_" + s
-                         + ") / (2L * __omp_nth)); if (__omp_k1_" + s + " < __omp_k0_" + s + " + __omp_ch_" + s
-                         + ") __omp_k1_" + s + " = __omp_k0_" + s + " + __omp_ch_" + s + "; if (__omp_k1_" + s + " > "
-                         + n_tot + ") __omp_k1_" + s + " = " + n_tot + "; ", loc, dst);
-                } else {
-                    code("long __omp_k1_" + s + " = __omp_k0_" + s + " + __omp_ch_" + s + "; if (__omp_k1_" + s + " > "
-                         + n_tot + ") __omp_k1_" + s + " = " + n_tot + "; ", loc, dst);
-                }
-                code("for (long " + k_var + " = __omp_k0_" + s + "; " + k_var + " < __omp_k1_" + s + "; ++" + k_var
-                     + ") { ", loc, dst);
+                     + "; if (__omp_ch_" + s + " < 1) __omp_ch_" + s + " = 1; for (;;) { long __omp_k1_" + s
+                     + " = 0; long __omp_k0_" + s + " = ::__warp_omp_sched_next_range(__omp_ctr_" + s + ", " + n_tot
+                     + ", __omp_ch_" + s + ", " + (guided ? "1" : "0") + ", __omp_nth, &__omp_k1_" + s + "); if (__omp_k0_"
+                     + s + " >= " + n_tot + ") break; for (long " + k_var + " = __omp_k0_" + s + "; " + k_var
+                     + " < __omp_k1_" + s + "; ++" + k_var + ") { ", loc, dst);
                 emit_iter_body(k_var);
                 code(" } } ", loc, dst);
             } else if (!cl.sched_chunk.empty()) {
                 code("long __omp_ch_" + s + " = " + chunk_expr + "; if (__omp_ch_" + s + " < 1) __omp_ch_" + s
-                     + " = 1; for (long __omp_b_" + s + " = (long)__omp_tid * __omp_ch_" + s + "; __omp_b_" + s + " < "
-                     + n_tot + "; __omp_b_" + s + " += (long)__omp_nth * __omp_ch_" + s + ") { long __omp_k1_" + s
-                     + " = __omp_b_" + s + " + __omp_ch_" + s + "; if (__omp_k1_" + s + " > " + n_tot + ") __omp_k1_"
-                     + s + " = " + n_tot + "; for (long " + k_var + " = __omp_b_" + s + "; " + k_var + " < __omp_k1_"
-                     + s + "; ++" + k_var + ") { ", loc, dst);
+                     + " = 1; for (long __omp_rstep_" + s + " = 0; ; ++__omp_rstep_" + s + ") { long __omp_blk_" + s
+                     + " = __omp_rstep_" + s + " * (long)__omp_nth + (long)__omp_tid; if (" + n_tot
+                     + " <= 0 || __omp_blk_" + s + " > (" + n_tot + " - 1) / __omp_ch_" + s
+                     + ") break; long __omp_b_" + s + " = __omp_blk_" + s + " * __omp_ch_" + s
+                     + "; long __omp_rem_" + s + " = " + n_tot + " - __omp_b_" + s + "; long __omp_k1_" + s
+                     + " = __omp_ch_" + s + " >= __omp_rem_" + s + " ? " + n_tot + " : (__omp_b_" + s + " + __omp_ch_"
+                     + s + "); for (long " + k_var + " = __omp_b_" + s + "; " + k_var + " < __omp_k1_" + s + "; ++"
+                     + k_var + ") { ", loc, dst);
                 emit_iter_body(k_var);
                 code(" } } ", loc, dst);
             } else {
@@ -729,8 +876,24 @@ struct Rewriter {
         i32 const_rhs = 0; // 1 for ++/--
         bool ok = false;
         bool is_postfix = false;
-        u8 pad_[2] = {};
+        bool is_cas_expr = false;
+        u8 pad_ = 0;
     };
+
+    bool range_contains_lval(TokRange rhs, TokRange lhs) const {
+        if (lhs.empty() || rhs.size() < lhs.size()) return false;
+        for (usize i = rhs.beg; i + lhs.size() <= rhs.end; ++i) {
+            bool member_ctx = (i > rhs.beg) && (toks[i - 1].kind == Tok::Dot || toks[i - 1].kind == Tok::Arrow
+                                                || toks[i - 1].kind == Tok::ColonColon);
+            if (!member_ctx && same_range({i, i + lhs.size()}, lhs)) {
+                if (lhs.size() == 1 && toks[lhs.beg].kind == Tok::Ident && i + 1 < rhs.end
+                    && toks[i + 1].kind == Tok::LParen)
+                    continue;
+                return true;
+            }
+        }
+        return false;
+    }
 
     AtomicUpdate parse_atomic_update(TokRange expr) const {
         AtomicUpdate u;
@@ -770,32 +933,44 @@ struct Rewriter {
                 }
             }
         }
-        // x = x op rhs  OR  x = rhs op x
+        // x = rhs: find the rightmost lowest-precedence top-level binary operator for exact C++ precedence
         usize eq = find_top_tok(expr, Tok::Assign);
         if (eq < expr.end) {
             TokRange lhs = strip_parens({expr.beg, eq});
             TokRange rhs = strip_parens({eq + 1, expr.end});
+            if (lhs.empty() || rhs.empty()) return u;
             int d2 = 0;
+            int min_prec = 100;
+            usize min_pos = rhs.end;
             for (usize i = rhs.beg; i < rhs.end; ++i) {
                 if (opens(toks[i].kind)) ++d2;
                 else if (closes(toks[i].kind) && d2 > 0) --d2;
-                else if (d2 == 0) {
-                    int b = bin_op_code(toks[i].kind);
-                    if (b >= 0) {
-                        TokRange a = strip_parens({rhs.beg, i});
-                        TokRange c = strip_parens({i + 1, rhs.end});
-                        if (same_range(a, lhs) && !c.empty()) {
-                            u.op = b;
-                            u.x = lhs;
-                            u.rhs = c;
-                            u.ok = true;
-                            return u;
-                        }
-                        if (same_range(c, lhs) && !a.empty()) {
-                            if (b == 0 || b == 2 || b == 4 || b == 5 || b == 6) u.op = b;
-                            else if (b == 1) u.op = 9; // rsub: a - x
-                            else if (b == 3) u.op = 10; // rdiv: a / x
-                            else continue;
+                else if (d2 == 0 && i > rhs.beg && can_end_expr(toks[i - 1].kind)) {
+                    int pr = bin_prec(toks[i].kind);
+                    if (pr < 100 && pr <= min_prec) {
+                        min_prec = pr;
+                        min_pos = i;
+                    }
+                }
+            }
+            if (min_pos < rhs.end) {
+                int b = bin_op_code(toks[min_pos].kind);
+                if (b >= 0) {
+                    TokRange a = strip_parens({rhs.beg, min_pos});
+                    TokRange c = strip_parens({min_pos + 1, rhs.end});
+                    if (same_range(a, lhs) && !c.empty()) {
+                        u.op = b;
+                        u.x = lhs;
+                        u.rhs = c;
+                        u.ok = true;
+                        return u;
+                    }
+                    if (same_range(c, lhs) && !a.empty()) {
+                        if (b == 0 || b == 2 || b == 4 || b == 5 || b == 6) u.op = b;
+                        else if (b == 1) u.op = 9; // rsub: a - x
+                        else if (b == 3) u.op = 10; // rdiv: a / x
+                        else b = -1;
+                        if (b >= 0) {
                             u.x = lhs;
                             u.rhs = a;
                             u.ok = true;
@@ -804,11 +979,40 @@ struct Rewriter {
                     }
                 }
             }
+            // Precedence-exact CAS fallback for multi-op expressions like `x = x - 3 - 2` or `x = x * 2 + 1`
+            if (range_contains_lval(rhs, lhs)) {
+                u.x = lhs;
+                u.rhs = rhs;
+                u.is_cas_expr = true;
+                u.ok = true;
+                return u;
+            }
         }
         return u;
     }
 
     void emit_atomic_rmw_call(const AtomicUpdate& u, bool ret_new, i32 order, SrcLoc loc, Vec<Token>& dst) {
+        if (u.is_cas_expr) {
+            code("::__warp_omp::atomic_cas_op(", loc, dst);
+            copy_raw(u.x, dst);
+            code(", [&](::__warp_omp::remove_cvref_t<decltype(", loc, dst);
+            copy_raw(u.x, dst);
+            code(")> __omp_old) { return (", loc, dst);
+            for (usize i = u.rhs.beg; i < u.rhs.end;) {
+                bool member_ctx = (i > u.rhs.beg) && (toks[i - 1].kind == Tok::Dot || toks[i - 1].kind == Tok::Arrow
+                                                      || toks[i - 1].kind == Tok::ColonColon);
+                bool fn_call = u.x.size() == 1 && toks[u.x.beg].kind == Tok::Ident && i + 1 < u.rhs.end
+                    && toks[i + 1].kind == Tok::LParen;
+                if (!member_ctx && !fn_call && i + u.x.size() <= u.rhs.end && same_range({i, i + u.x.size()}, u.x)) {
+                    code("__omp_old", loc, dst);
+                    i += u.x.size();
+                } else {
+                    dst.push_back(toks[i++]);
+                }
+            }
+            code("); }, " + String(ret_new ? "true" : "false") + ", " + std::to_string(order) + ")", loc, dst);
+            return;
+        }
         code("::__warp_omp::atomic_rmw<" + std::to_string(u.op) + ", " + (ret_new ? "true" : "false") + ">(", loc, dst);
         copy_raw(u.x, dst);
         code(", ", loc, dst);
@@ -951,7 +1155,10 @@ struct Rewriter {
         }
 
         auto emit_dispatch = [&] {
-            code(emit_private_decls(cl, id), loc, dst);
+            code(emit_private_decls(cl, id, own_parallel), loc, dst);
+            if (!own_parallel && has_fp_lp_overlap(cl)) {
+                code("::__warp_omp_barrier(); ", loc, dst);
+            }
             code(emit_red_prolog(cl, id), loc, dst);
             code("long* __omp_sctr_" + s + " = ::__warp_omp_work_slot(); for (;;) { long __omp_si_" + s
                  + " = ::__warp_omp_sched_next(__omp_sctr_" + s + ", " + std::to_string(secs.size())
@@ -959,10 +1166,11 @@ struct Rewriter {
                  + "L) break; switch (__omp_si_" + s + ") { ", loc, dst);
             for (usize idx = 0; idx < secs.size(); ++idx) {
                 code("case " + std::to_string(idx) + "L: { ", loc, dst);
-                rewrite_range(secs[idx].beg, secs[idx].end, dst);
                 if (idx + 1 == secs.size() && !cl.lastprivates.empty()) {
-                    code(" " + emit_lastprivate_copyback(cl, id), loc, dst);
+                    code("auto __omp_slpg_" + s + " = ::__warp_omp::make_scope_exit(true, [&]() { "
+                         + emit_lastprivate_copyback(cl, id) + " }); ", loc, dst);
                 }
+                rewrite_range(secs[idx].beg, secs[idx].end, dst);
                 code(" } break; ", loc, dst);
             }
             code("default: break; } } ", loc, dst);
@@ -972,10 +1180,10 @@ struct Rewriter {
         if (own_parallel) {
             String req = cl.num_threads.empty() ? "0" : ("(int)(" + cl.num_threads + ")");
             if (!cl.if_cond.empty()) req = "((" + cl.if_cond + ") ? (" + req + ") : 1)";
-            code("::__warp_omp::run_parallel(" + req + ", [&](int __omp_tid, int __omp_nth) { (void)__omp_tid; (void)__omp_nth; ",
-                 loc, dst);
+            code("{ " + emit_firstprivate_snapshots(cl, id) + "::__warp_omp::run_parallel(" + req
+                 + ", [&](int __omp_tid, int __omp_nth) { (void)__omp_tid; (void)__omp_nth; ", loc, dst);
             emit_dispatch();
-            code(" });", loc, dst);
+            code(" }); }", loc, dst);
         } else {
             code("{ int __omp_tid = ::omp_get_thread_num(); int __omp_nth = ::omp_get_num_threads(); (void)__omp_tid; (void)__omp_nth; ",
                  loc, dst);
@@ -1041,24 +1249,29 @@ struct Rewriter {
                 usize cur = k;
                 usize end_bound = to;
                 ForLoopTok first = parse_for_loop(cur, end_bound);
-                if (first.ok) {
-                    usize outer_end = first.end_pos;
-                    loops.push_back(first);
-                    for (i32 c = 1; c < cl.collapse; ++c) {
-                        TokRange b = loops.back().body;
-                        // Unwrap optional braces around a single nested for-loop
-                        if (b.size() >= 2 && toks[b.beg].kind == Tok::LBrace && toks[b.end - 1].kind == Tok::RBrace) {
-                            b.beg += 1;
-                            b.end -= 1;
-                        }
-                        ForLoopTok inner = parse_for_loop(b.beg, b.end);
-                        if (!inner.ok || inner.end_pos != b.end) break;
-                        loops.push_back(inner);
-                    }
-                    emit_for_construct(loops, cl, id, d1 == "parallel", loc, dst);
-                    k = outer_end;
-                    continue;
+                if (!first.ok) {
+                    fatal(loc, "unsupported or non-canonical loop following '#pragma omp %s'",
+                          d1 == "parallel" ? "parallel for" : "for");
                 }
+                usize outer_end = first.end_pos;
+                loops.push_back(first);
+                for (i32 c = 1; c < cl.collapse; ++c) {
+                    TokRange b = loops.back().body;
+                    // Unwrap optional braces around a single nested for-loop
+                    if (b.size() >= 2 && toks[b.beg].kind == Tok::LBrace && toks[b.end - 1].kind == Tok::RBrace) {
+                        b.beg += 1;
+                        b.end -= 1;
+                    }
+                    ForLoopTok inner = parse_for_loop(b.beg, b.end);
+                    if (!inner.ok || inner.end_pos != b.end) {
+                        fatal(loc, "'#pragma omp %s collapse(%d)' requires %d perfectly nested canonical for-loops",
+                              d1 == "parallel" ? "parallel for" : "for", int(cl.collapse), int(cl.collapse));
+                    }
+                    loops.push_back(inner);
+                }
+                emit_for_construct(loops, cl, id, d1 == "parallel", loc, dst);
+                k = outer_end;
+                continue;
             }
             if ((d1 == "parallel" && d2 == "sections") || d1 == "sections") {
                 usize b1 = extract_stmt(k, to);
@@ -1070,19 +1283,27 @@ struct Rewriter {
                 usize b1 = extract_stmt(k, to);
                 String req = cl.num_threads.empty() ? "0" : ("(int)(" + cl.num_threads + ")");
                 if (!cl.if_cond.empty()) req = "((" + cl.if_cond + ") ? (" + req + ") : 1)";
-                code("::__warp_omp::run_parallel(" + req
+                code("{ " + emit_firstprivate_snapshots(cl, id) + "::__warp_omp::run_parallel(" + req
                      + ", [&](int __omp_tid, int __omp_nth) { (void)__omp_tid; (void)__omp_nth; "
-                     + emit_private_decls(cl, id) + emit_red_prolog(cl, id), loc, dst);
+                     + emit_private_decls(cl, id, true) + emit_red_prolog(cl, id), loc, dst);
                 rewrite_range(k, b1, dst);
-                code(" " + emit_red_epilog(cl, id) + " });", loc, dst);
+                code(" " + emit_red_epilog(cl, id) + " }); }", loc, dst);
                 k = b1;
                 continue;
             }
             if (d1 == "critical") {
                 usize b1 = extract_stmt(k, to);
-                u32 slot = cl.crit_name.empty() ? 0u : (1u + hash_slot(cl.crit_name));
-                code("{ ::__warp_omp::critical_guard __omp_cg_" + std::to_string(id) + "(" + std::to_string(slot)
-                     + "); ", loc, dst);
+                if (cl.crit_name.empty()) {
+                    code("{ ::__warp_omp::critical_guard __omp_cg_" + std::to_string(id) + "(0); ", loc, dst);
+                } else {
+                    String esc;
+                    for (char c : cl.crit_name) {
+                        if (c == '\\' || c == '"') esc.push_back('\\');
+                        esc.push_back(c);
+                    }
+                    code("{ ::__warp_omp::named_critical_guard __omp_cg_" + std::to_string(id) + "(\"" + esc + "\"); ",
+                         loc, dst);
+                }
                 rewrite_range(k, b1, dst);
                 code(" }", loc, dst);
                 k = b1;

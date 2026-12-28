@@ -44,7 +44,7 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                   irf->name);
         if constexpr (target_os_unix) {
             auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
-            if (!is_import && any_of(f->ty->params, code))
+            if (any_of(f->ty->params, code))
                 fatal(
                     f->loc,
                     "'{}' is named to the host: a function pointer of FTLC's is no address the host can call: "
@@ -52,7 +52,7 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                     "export_name ({})",
                     irf->name, arch_info.arch == Arch::A64 ? "dlsym" : "GetProcAddress");
             for (int left[2] = {8, 8}; const Type* t : f->ty->params)
-                if (!is_import && arch_info.arch == Arch::A64 && --left[t->is_float()] < 0 && t->size < 8)
+                if (arch_info.arch == Arch::A64 && --left[t->is_float()] < 0 && t->size < 8)
                     fatal(
                         f->loc, "'{}' is named to the host: a parameter passed on the stack must have 8 bytes",
                         irf->name);

@@ -21,6 +21,7 @@
 #include "os/dyn_import.h"
 #if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
 #include "os/jit_server.h"
+#include "ir/udf_verify.h"
 #endif
 #include "front/libimage.h"
 #include "plugin/emit.h"
@@ -275,6 +276,8 @@ struct Options {
     bool reactor = false;
     bool shared = false;
     bool emit_jit_blob = false;
+    bool no_plugins = false;
+    bool no_host_includes = false;
     bool openmp = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
@@ -1270,6 +1273,8 @@ Options parse_args(int argc, char** argv) {
         else if (a.starts_with("--param=")) continue;
         else if (a == "-shared" || a == "-dynamiclib") o.shared = true;
         else if (a == "--emit-jit-blob") o.emit_jit_blob = o.shared = true;
+        else if (a == "--no-plugins") o.no_plugins = true, Ftl::Plugin::plugins_disabled = true;
+        else if (a == "--no-host-includes") o.no_host_includes = true;
         else if (a == "-install_name" && i + 1 < argc) o.install_name = argv[++i];
         else if (a == "-rpath" && i + 1 < argc) o.rpaths.push_back(argv[++i]);
         else if (a == "-pg" || a == "--coverage")
@@ -1330,10 +1335,10 @@ Options parse_args(int argc, char** argv) {
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib") || base.ends_with(".tbd"))) {
-            Ftl::DynImport::DynLib dl;
-            if (!Ftl::DynImport::load_dyn_lib(String(in), dl, Ftl::arch_info.arch == Ftl::Arch::A64))
+            Vec<Ftl::DynImport::DynLib> dls;
+            if (!Ftl::DynImport::load_dyn_libs(String(in), dls, Ftl::arch_info.arch == Ftl::Arch::A64))
                 Ftl::fatal("'%s': cannot read shared library symbols", o.inputs[k]);
-            o.dyn_libs.push_back(std::move(dl));
+            for (auto& dl : dls) o.dyn_libs.push_back(std::move(dl));
             continue;
         }
         kept_inputs.push_back(o.inputs[k]);
@@ -2933,7 +2938,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     enable_arena_chunk_prefault();
     front_end_cache_group(true);
     Vec<u8> main_lines, foreign_main_lines;
-    IncludeFiles inc{opt.include_dirs, opt.quote_count};
+    Ftl::Plugin::plugins_disabled = opt.no_plugins;
+    IncludeFiles inc{opt.include_dirs, opt.quote_count, !opt.no_host_includes};
     diag_set_system_dirs(Vec<String>(opt.include_dirs.begin() + opt.system_from, opt.include_dirs.end()));
     Vec<String> deps;
     StringSet system_deps;
@@ -3255,6 +3261,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     parse_setup.main_optional = opt.assembly || object || opt.reactor || opt.shared;
     parse_setup.shared = opt.shared;
     parse_setup.dyn_linux = !opt.dyn_libs.empty();
+    parse_setup.emit_jit_blob = opt.emit_jit_blob;
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3354,15 +3361,23 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (opt.shared) {
             UnorderedSet<String> seen_exp;
             for (Func* f : prog.funcs) {
-                if (!exportable_shared(f)) continue;
                 StringView n = interner().name(f->name);
                 if (n.empty() || n.starts_with("__") || n == "main") continue;
-                if (f->extern_c || f->c_linkage || !cxx) {
-                    if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
-                    if (seen_exp.insert(String(n)).second) {
-                        prog.host_names[f][2] = interner().intern(n) + 1;
-                        if (!contains(prog.roots, f)) prog.roots.push_back(f);
+                if (!(f->extern_c || f->c_linkage || !cxx)) continue;
+                if (!f->body || f->runtime || f->lazy || f->dispatcher || f->implicit || (f->attrs & Ftl::FnAttr::Internal))
+                    continue;
+                if (!exportable_shared(f)) {
+                    if (f->extern_c && !Ftl::diag_no_warnings()) {
+                        Ftl::diag_driver_message(false, "shared/JIT export skipped for extern \"C\" function '"
+                                                            + String(n)
+                                                            + "': signature is not host-ABI exportable");
                     }
+                    continue;
+                }
+                if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                if (seen_exp.insert(String(n)).second) {
+                    prog.host_names[f][2] = interner().intern(n) + 1;
+                    if (!contains(prog.roots, f)) prog.roots.push_back(f);
                 }
             }
             UnorderedSet<String> seen_data_exp;
@@ -3428,6 +3443,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
     IR::Module mod = IR::lower(prog, lo);
+    if (!object && !diag_errors()) {
+        IR::verify_warpdb_udfs(prog, mod);
+        if (diag_errors()) diag_finish();
+    }
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
         if (String cwd = current_dir(); !path.starts_with("/") && !cwd.empty()) path = cwd + "/" + path;
@@ -3480,7 +3499,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     }
             }
         }
-        mod.indirect_linux_tls = mod.shared || dyn_linux;
+        mod.indirect_tls = mod.shared || dyn_linux;
+    } else if constexpr (Ftl::target_os_macos) {
+        mod.indirect_tls = mod.shared;
     }
     mod.install_name = opt.install_name;
     mod.max_memory = opt.max_memory;
@@ -3508,7 +3529,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
     if (Ftl::target_is_x64 && !opt.emit_ir && !inline_notes && !facts && opt.pgo == Options::Pgo::None && !co.debug
-        && !co.symbols && !debug_env().syms && !opt.shared && !mod.indirect_linux_tls) {
+        && !co.symbols && !debug_env().syms && !opt.shared && !mod.indirect_tls) {
 #if defined(FTL_ARCH_X64)
         exe.copies = true;
 #endif
@@ -4149,10 +4170,10 @@ int compile_main(Options& opt) {
             String dyn_p = Ftl::DynImport::find_dyn_lib(
                 name, opt.lib_dirs, Ftl::target_os_macos, Ftl::arch_info.arch == Ftl::Arch::A64, opt.sysroot);
             if (!dyn_p.empty()) {
-                Ftl::DynImport::DynLib dl;
-                if (!Ftl::DynImport::load_dyn_lib(dyn_p, dl, Ftl::arch_info.arch == Ftl::Arch::A64))
+                Vec<Ftl::DynImport::DynLib> dls;
+                if (!Ftl::DynImport::load_dyn_libs(dyn_p, dls, Ftl::arch_info.arch == Ftl::Arch::A64))
                     Ftl::fatal("-l%s: found '%s' but could not read its exported symbols", name.c_str(), dyn_p.c_str());
-                opt.dyn_libs.push_back(std::move(dl));
+                for (auto& dl : dls) opt.dyn_libs.push_back(std::move(dl));
                 lib_paths[l] = std::move(dyn_p);
             } else {
                 Ftl::fatal("-l%s: cannot find library (searched -L paths and system shared libraries)", name.c_str());

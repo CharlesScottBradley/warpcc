@@ -1848,16 +1848,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::StrAddr: return data_addr(r, i32(v->imm), true);
             case Op::GlobalAddr:
                 if (tls_global(v)) {
+                    if (mod_.indirect_tls) {
+                        mov_addr(a_, out_.data, r, i32(v->imm), false, true);
+                        a_.ins(sxtw(r, r));
+                        return;
+                    }
                     u32 t = LR;
                     if constexpr (target_os_macos) {
                         thread_ptr(r, t);
                         mov_addr(a_, out_.data, t, i32(v->imm), false, true);
                         return a_.ins(add_ext(false, r, r, t, 6, 0));
-                    }
-                    if (target_os_linux && mod_.indirect_linux_tls) {
-                        mov_addr(a_, out_.data, r, i32(v->imm), false, true);
-                        a_.ins(sxtw(r, r));
-                        return;
                     }
                     if (!(tls_bound >> 24)) {
                         a_.ins(mrs_tpidr(r));
@@ -4547,7 +4547,9 @@ void Executable::begin(IR::Module& m) {
     if (opts_.shared) {
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
-        if constexpr (target_os_macos) {
+        if (Function* wenv = find_function(m, "__ftl_wjit_init_env")) {
+            emit_call(s_->entry, wenv);
+        } else if constexpr (target_os_macos) {
             if (Function* hook = find_function(m, String(target_start_hook).c_str())) {
                 mov_addr(a, s_->entry.data, X0, s_->tcb, false, false);
                 a.ins(movz(1, 1, 0));
@@ -4562,7 +4564,7 @@ void Executable::begin(IR::Module& m) {
     }
     if constexpr (target_os_macos) {
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, 19 + k, k));
-    } else if (!m.indirect_linux_tls) {
+    } else if (!m.indirect_tls) {
         mov_addr(a, s_->entry.data, T0, s_->tcb, false, false);
         if (opts_.pie) a.ins(ldst_uimm(3, 0, false, T0, T0, 0));
         a.ins(msr_tpidr(T0));
@@ -4653,7 +4655,7 @@ void Executable::write(const char* path) {
         for (auto [at, to] : fc.code_words)
             link.relocs.push_back({u32(base + at), RelocKind::Abs32Code, false, -1, i64(base + to)});
     }
-    if (!target_os_macos && opts_.pie) {
+    if (!target_os_macos && opts_.pie && !opts_.shared) {
         u32 align = 4096;
         for (const auto& g : m.globals) align = max(align, g.align);
         if (StartFixups need = start_fixups(link, m); need.relocates() || align > 4096) {

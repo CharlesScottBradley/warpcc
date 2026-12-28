@@ -22,6 +22,7 @@ struct ParseSetup {
     bool main_optional = false;
     bool shared = false;
     bool dyn_linux = false;
+    bool emit_jit_blob = false;
 };
 extern ParseSetup parse_setup;
 

@@ -1,6 +1,6 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Charles Scott Bradley
-// Additive WJIT0001 relocatable JIT blob emitter consuming Ftl::Backend::LinkImage.
+// Additive WJIT0002 relocatable JIT blob emitter consuming Ftl::Backend::LinkImage.
 
 #include "backend/backend.h"
 #include "os/jit_blob.h"
@@ -59,7 +59,7 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
     const u16 w_arch = is_a64 ? WJIT_ARCH_A64 : WJIT_ARCH_X64;
     const u16 w_os = target_os_macos ? WJIT_OS_MACOS : WJIT_OS_LINUX;
 
-    // 1. Collect live globals/strings and external host imports
+    // 1. Collect live globals/strings and external host imports (with origin tags)
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
     Vec<i32> work;
     auto mark_live = [&](bool is_string, i32 idx) {
@@ -72,19 +72,32 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
         }
     };
 
-    Vec<String> import_names;
+    struct RawImp {
+        String name;
+        u32 flags;
+    };
+    Vec<RawImp> import_recs;
     UnorderedMap<const Function*, u32> import_index;
 
     for (const Reloc& r : img.relocs) {
         if (r.kind == RelocKind::A64Call26 || r.kind == RelocKind::CallRel32) {
             if (r.func && r.func->text_pos < 0) {
                 auto it = m.host_imports.find(r.func);
-                bool is_host = it != m.host_imports.end() || target_host_function(r.func->name);
-                if (is_host && import_index.try_emplace(r.func, u32(import_names.size())).second) {
-                    String sym = it != m.host_imports.end()
-                        ? it->second.second
-                        : r.func->name.substr(target_host_prefixes[0].prefix.size());
-                    import_names.push_back(std::move(sym));
+                bool is_rt_prefix = target_host_function(r.func->name);
+                bool is_host = it != m.host_imports.end() || is_rt_prefix;
+                if (is_host && import_index.try_emplace(r.func, u32(import_recs.size())).second) {
+                    String sym;
+                    u32 flags = WJIT_IMP_USER_HOST;
+                    if (it != m.host_imports.end()) {
+                        sym = it->second.second;
+                        if (it->second.first == "__warpcc_rt" || is_rt_prefix) {
+                            flags = WJIT_IMP_RUNTIME_OS;
+                        }
+                    } else {
+                        sym = r.func->name.substr(target_host_prefixes[0].prefix.size());
+                        flags = WJIT_IMP_RUNTIME_OS;
+                    }
+                    import_recs.push_back({std::move(sym), flags});
                 }
             }
             continue;
@@ -99,6 +112,9 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
     for (const auto& [g, _] : m.host_data_exports)
         if (g >= 0 && usize(g) < m.globals.size() && !m.globals[usize(g)].tls) mark_live(false, g);
     if (img.tcb >= 0 && usize(img.tcb) < m.globals.size()) mark_live(false, img.tcb);
+    for (usize i = 0; i < m.globals.size(); ++i) {
+        if (!m.globals[i].tls && m.globals[i].name == "__ftl_wjit_mod_id") mark_live(false, i32(i));
+    }
     while (!work.empty()) {
         i32 g = take_back(work);
         for (const auto& r : m.globals[usize(g)].relocs) {
@@ -138,6 +154,7 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
         const auto& g = m.globals[i];
         if (g.zero || g.tls || !glob_live[i] || i32(i) == img.tcb || !is_ro[i]) continue;
         u32 al = g.align ? g.align : 1u;
+        if (al > 65536u) fatal("jit-blob: rodata global '{}' alignment {} exceeds 65536", g.name, al);
         if (al > rodata_align) rodata_align = al;
         rodata.resize(wjit_align_up(rodata.size(), al), 0);
         glob_seg[i] = WJIT_SEG_RODATA;
@@ -147,7 +164,10 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
 
     // Layout RW DATA (initialized RW globals + TLS + __ftl_tcb + tls_init copy) + BSS
     Vec<u8> rwdata;
+    u32 rw_align = 16;
     auto align_rw = [&](u32 al) {
+        if (al > 65536u) fatal("jit-blob: rw global alignment {} exceeds 65536", al);
+        if (al > rw_align) rw_align = al;
         if (al > 1) rwdata.resize(wjit_align_up(rwdata.size(), al), 0);
     };
     for (usize i = 0; i < m.globals.size(); ++i) {
@@ -207,6 +227,8 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
             const auto& g = m.globals[i];
             if (!g.zero || g.tls || !glob_live[i] || (g.size >= (1u << 20)) != big) continue;
             u32 al = g.align ? g.align : 1u;
+            if (al > 65536u) fatal("jit-blob: bss global '{}' alignment {} exceeds 65536", g.name, al);
+            if (al > rw_align) rw_align = al;
             bss_cursor = wjit_align_up(bss_cursor, al);
             glob_seg[i] = WJIT_SEG_RW;
             glob_off[i] = u32(bss_cursor);
@@ -216,13 +238,19 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
     if (bss_cursor > 0x7FFFFFFFULL) fatal("jit-blob: RW segment exceeds 2 GiB");
     u32 bss_size = u32(bss_cursor - data_size);
 
-    // Record macOS __ftl_tls_key RW offset if live so unload can release the pthread key cleanly
-    u32 tls_key_off = kNoOffset;
+    // Record __ftl_wjit_mod_id offset so libwarpcc stamps a unique monotonic module ID at load time
+    u32 mod_id_off = kNoOffset;
     for (usize i = 0; i < m.globals.size(); ++i) {
-        if (glob_live[i] && !m.globals[i].tls && m.globals[i].name == "__ftl_tls_key" && m.globals[i].size >= 4) {
-            tls_key_off = glob_off[i];
+        if (glob_live[i] && !m.globals[i].tls && m.globals[i].name == "__ftl_wjit_mod_id" && m.globals[i].size >= 8) {
+            mod_id_off = glob_off[i];
             break;
         }
+    }
+
+    // Record __ftl_wjit_fini offset so libwarpcc runs C++ static destructors & atexit handlers on unload
+    u32 fini_off = kNoOffset;
+    if (const Function* ff = find_function(m, "__ftl_wjit_fini"); ff && ff->text_pos >= 0) {
+        fini_off = u32(ff->text_pos);
     }
 
     // 3. Record 64-bit internal pointer fixups in RW data
@@ -286,15 +314,6 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::CallRel32Off:
                 wjit_patch_i32(code_buf, r.at, i64(r.func->text_pos) + r.addend - i64(r.at + 4), "text");
                 break;
-            case RelocKind::TableRel32:
-                wjit_patch_i32(code_buf, r.at, i64(r.func->table_pos) - i64(r.at + 4), "table");
-                break;
-            case RelocKind::FuncTable64: {
-                if (!r.func || r.func->text_pos < 0) fatal("jit-blob: unemitted function table entry");
-                i64 v = i64(r.func->text_pos) - r.addend;
-                std::memcpy(code_buf.data() + r.at, &v, 8);
-                break;
-            }
             case RelocKind::A64MovTpOff32: {
                 u64 addr = u64(glob_off[usize(r.index)]) + u64(r.addend);
                 u32 v = u32(addr - u64(tcb_off));
@@ -346,7 +365,6 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::ImageMark: {
                 if (r.index != i32(ImageMark::Base))
                     fatal("jit-blob: ImageMark kind {} unsupported in WJIT", r.index);
-                // PIE image-base anchor: resolves to rx base (code offset 0), paired with ImageOff32.
                 if constexpr (arch_info.arch == Arch::A64) {
                     code_relocs.push_back({r.at, 0, 0, WJIT_RELOC_A64_ADR_PAGE21, WJIT_SEG_CODE, 0, 0});
                     code_relocs.push_back({r.at + 4, 0, 0, WJIT_RELOC_A64_LO12, WJIT_SEG_CODE, 0, 0});
@@ -355,6 +373,8 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
                 }
                 break;
             }
+            case RelocKind::TableRel32:
+            case RelocKind::FuncTable64:
             case RelocKind::A64MovAbs32:
             case RelocKind::Abs32:
             case RelocKind::Abs32Code:
@@ -374,8 +394,8 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
     };
 
     Vec<WjitImport> w_imports;
-    w_imports.reserve(import_names.size());
-    for (const String& sym : import_names) w_imports.push_back({add_str(sym)});
+    w_imports.reserve(import_recs.size());
+    for (const RawImp& imp : import_recs) w_imports.push_back({add_str(imp.name), imp.flags});
 
     struct RawExp {
         String name;
@@ -401,26 +421,30 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
     w_exports.reserve(raw_exports.size());
     for (const RawExp& e : raw_exports) w_exports.push_back({add_str(e.name), e.seg, e.off, e.is_data});
 
-    // 6. Serialize flat WJIT0001 bundle
+    // 6. Serialize flat WJIT0002 bundle
     WjitHeader hdr{};
     hdr.magic = kWjitMagic;
     hdr.arch = w_arch;
     hdr.os = w_os;
-    hdr.flags = WJIT_FLAG_HAS_INIT | (tls_key_off != kNoOffset ? WJIT_FLAG_HAS_TLS_KEY : 0u);
+    hdr.flags = WJIT_FLAG_HAS_INIT
+        | (fini_off != kNoOffset ? WJIT_FLAG_HAS_FINI : 0u)
+        | (mod_id_off != kNoOffset ? WJIT_FLAG_HAS_MOD_ID : 0u);
     hdr.code_size = u32(code_buf.size());
     hdr.code_align = img.code_align ? img.code_align : 16u;
     hdr.rodata_size = u32(rodata.size());
     hdr.rodata_align = rodata_align;
     hdr.data_size = data_size;
     hdr.bss_size = bss_size;
+    hdr.rw_align = rw_align;
     hdr.init_offset = 0; // shared-mode initializer sits at code offset 0
-    hdr.tcb_offset = tcb_off;
-    hdr.tls_key_offset = tls_key_off;
+    hdr.fini_offset = fini_off;
+    hdr.mod_id_offset = mod_id_off;
     hdr.n_imports = u32(w_imports.size());
     hdr.n_exports = u32(w_exports.size());
     hdr.n_code_relocs = u32(code_relocs.size());
     hdr.n_data_relocs = u32(data_relocs.size());
     hdr.strtab_size = u32(strtab.size());
+    hdr.reserved0 = 0;
 
     Vec<u8> out;
     out.reserve(sizeof(hdr) + code_buf.size() + rodata.size() + rwdata.size()

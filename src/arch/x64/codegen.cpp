@@ -1869,7 +1869,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (e != u) skip_[e->id] = Fold::Rmw;
     }
     void fold_tls_addresses() {
-        if (!has_tls_ || target_os_windows || mod_.indirect_linux_tls) return;
+        if (!has_tls_ || target_os_windows || mod_.indirect_tls) return;
         auto only_accesses = [&](auto& self, Inst* a) -> bool {
             for (Inst* u : uses_[a->id]) {
                 if (u->ops[0] != a || (u->ops.size() > 1 && u->ops[1] == a)) return false;
@@ -7159,7 +7159,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     load_base(d, i);
                     return finish(i, d);
                 }
-                if (target_os_linux && mod_.indirect_linux_tls) {
+                if (mod_.indirect_tls) {
                     a_.rr({0xC7}, 0, d, true);
                     out_.abs.push_back({u32(a_.here()), i32(i->imm), 0, false, true});
                     a_.u32le(0);
@@ -8644,12 +8644,16 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
     if (m.shared) {
         img.a.push(RBP);
         img.a.mov_rr(RBP, RSP, true);
+        if (Function* wenv = find_function(m, "__ftl_wjit_init_env")) img.add_call(img.a.call(), wenv);
+        if (stack_protector) {
+            if (Function* f = find_function(m, "__ftl_ssp_init")) img.add_call(img.a.call(), f);
+        }
         if (m.global_init) img.add_call(img.a.call(), m.global_init);
         img.a.pop(RBP);
         img.a.ret();
         return;
     }
-    if (!m.indirect_linux_tls) {
+    if (!m.indirect_tls) {
         img.a.mov_r_i32(RDI, 0x1002);
         if (img.link.pie) {
             address(RSI, img.link.tcb);

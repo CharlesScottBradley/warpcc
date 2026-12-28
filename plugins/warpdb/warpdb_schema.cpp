@@ -12,17 +12,10 @@ using Ftl::Plugin::FileIn;
 using Ftl::Plugin::LiteralIn;
 using Ftl::Plugin::Out;
 
-inline constexpr const char* support = R"(namespace warpdb {
-template <std::size_t ParamCount>
-struct CompiledSqlLiteral {
-    const char* sql;
-    std::size_t length;
-    static constexpr std::size_t param_count = ParamCount;
-    constexpr std::string_view view() const noexcept { return {sql, length}; }
-    constexpr const char* c_str() const noexcept { return sql; }
-};
-}
-)";
+#define FTLC_PLUGIN_SUPPORT(name, text) inline constexpr const char* support_##name = text;
+#include "ftlc_plugin_supports.inc"
+#undef FTLC_PLUGIN_SUPPORT
+inline constexpr const char* support = support_warpdb_schema;
 
 namespace {
 
@@ -71,6 +64,18 @@ StringView warp_type_to_cxx(StringView t) {
     return "";
 }
 
+bool is_hex_digit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+String cxx_i64_lit(i64 v) {
+    if (v == (-9223372036854775807LL - 1LL)) return "(-9223372036854775807LL - 1LL)";
+    return std::to_string(v) + "LL";
+}
+String cxx_i32_lit(i64 v) {
+    if (v == -2147483648LL) return "(-2147483647 - 1)";
+    return std::to_string(i32(v));
+}
+
 // Minimal zero-dependency JSON parser for WarpDB table.meta.json files.
 struct JsonParser {
     const FileIn& in;
@@ -102,6 +107,7 @@ struct JsonParser {
         out.clear();
         while (pos < s.size() && s[pos] != '"') {
             char c = s[pos++];
+            if (u8(c) < 0x20u) return fail(pos - 1, "unescaped control character in JSON string");
             if (c == '\\') {
                 if (pos >= s.size()) return fail(at_out, "unterminated escape in JSON string");
                 char e = s[pos++];
@@ -111,8 +117,15 @@ struct JsonParser {
                 else if (e == 'r') out += '\r';
                 else if (e == 'b') out += '\b';
                 else if (e == 'f') out += '\f';
-                else if (e == 'u' && pos + 4 <= s.size()) pos += 4, out += '?';
-                else return fail(pos - 1, "invalid JSON escape sequence");
+                else if (e == 'u') {
+                    if (pos + 4 > s.size()) return fail(pos - 1, "truncated \\uXXXX escape in JSON string");
+                    for (u32 k = 0; k < 4; ++k) {
+                        if (!is_hex_digit(s[pos + k]))
+                            return fail(pos + k, "invalid hex digit in \\uXXXX JSON escape");
+                    }
+                    pos += 4;
+                    out += '?';
+                } else return fail(pos - 1, "invalid JSON escape sequence");
             } else {
                 out += c;
             }
@@ -127,11 +140,23 @@ struct JsonParser {
         bool neg = false;
         if (pos < s.size() && s[pos] == '-') neg = true, ++pos;
         if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return fail(start, "expected JSON integer");
+        constexpr u64 kInt64Max = (u64(1) << 63) - 1u;
+        constexpr u64 kInt64MinMag = u64(1) << 63;
+        u64 limit = neg ? kInt64MinMag : kInt64Max;
         u64 acc = 0;
         while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
-            acc = acc * 10 + u64(s[pos++] - '0');
+            u64 d = u64(s[pos++] - '0');
+            if (acc > (limit - d) / 10u) return fail(start, "JSON integer out of 64-bit signed range");
+            acc = acc * 10u + d;
         }
-        out = neg ? -i64(acc) : i64(acc);
+        if (pos < s.size() && (s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E'))
+            return fail(start, "expected JSON integer, got floating-point number");
+        if (neg) {
+            if (acc == kInt64MinMag) out = i64(-9223372036854775807LL - 1LL);
+            else out = -i64(acc);
+        } else {
+            out = i64(acc);
+        }
         return true;
     }
     bool parse_bool(bool& out) {
@@ -203,6 +228,7 @@ void provide_schema(const FileIn& in, Out& out) {
     u32 table_name_at = 0;
     i64 num_rows = 0;
     i64 format_version = 2;
+    u32 format_version_at = 0;
     Vec<ColSpec> cols;
     bool saw_columns = false;
 
@@ -217,6 +243,7 @@ void provide_schema(const FileIn& in, Out& out) {
             } else if (key == "num_rows") {
                 if (!jp.parse_int(num_rows)) return;
             } else if (key == "format_version" || key == "version") {
+                format_version_at = jp.pos;
                 if (!jp.parse_int(format_version)) return;
             } else if (key == "columns") {
                 saw_columns = true;
@@ -266,6 +293,19 @@ void provide_schema(const FileIn& in, Out& out) {
             if (!jp.expect('}')) return;
             break;
         }
+    } else {
+        if (!jp.expect('}')) return;
+    }
+
+    jp.skip_ws();
+    if (jp.pos != jp.s.size()) {
+        jp.fail(jp.pos, "unexpected trailing content after WarpDB metadata JSON object");
+        return;
+    }
+
+    if (format_version < -2147483648LL || format_version > 2147483647LL) {
+        in.error(format_version_at, "WarpDB format_version out of 32-bit int range");
+        return;
     }
 
     if (table_name.empty()) {
@@ -311,8 +351,8 @@ void provide_schema(const FileIn& in, Out& out) {
     }
     out.code("static constexpr const char* table_name =", table_name_at);
     out.string(table_name, table_name_at);
-    out.code("; static constexpr long long num_rows = " + std::to_string(num_rows)
-                 + "LL; static constexpr int format_version = " + std::to_string(format_version)
+    out.code("; static constexpr long long num_rows = " + cxx_i64_lit(num_rows)
+                 + "; static constexpr int format_version = " + cxx_i32_lit(format_version)
                  + "; static constexpr std::size_t column_count = " + std::to_string(cols.size())
                  + "UL; static constexpr std::array<const char*, " + std::to_string(cols.size())
                  + "UL> column_names = {",
@@ -344,12 +384,23 @@ void wsql_literal(const LiteralIn& in, Out& out) {
             }
             if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') {
                 u32 start = i;
-                usize end = sql.find("*/", i + 2);
-                if (end == StringView::npos) {
+                i += 2;
+                int cdepth = 1;
+                while (i < n && cdepth > 0) {
+                    if (i + 1 < n && sql[i] == '/' && sql[i + 1] == '*') {
+                        ++cdepth;
+                        i += 2;
+                    } else if (i + 1 < n && sql[i] == '*' && sql[i + 1] == '/') {
+                        --cdepth;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                if (cdepth != 0) {
                     out.error(start, "unterminated block comment in wsql literal", 2);
                     return false;
                 }
-                i = u32(end + 2);
                 continue;
             }
             return true;
@@ -362,11 +413,18 @@ void wsql_literal(const LiteralIn& in, Out& out) {
         return;
     }
 
+    // Allow parenthesized set-op queries like `(SELECT 1) UNION (SELECT 2)`.
+    while (i < n && sql[i] == '(') {
+        ++i;
+        if (!skip_ws_comments()) return;
+    }
+
     // Validate leading SQL keyword.
     u32 kw_start = i;
     while (i < n && (is_ident_start(sql[i]) || (sql[i] >= '0' && sql[i] <= '9'))) ++i;
     StringView first_kw = sql.substr(kw_start, i - kw_start);
     bool valid_head = ieq(first_kw, "SELECT") || ieq(first_kw, "WITH") || ieq(first_kw, "EXPLAIN")
+        || ieq(first_kw, "VALUES") || ieq(first_kw, "TABLE")
         || ieq(first_kw, "CREATE") || ieq(first_kw, "INSERT") || ieq(first_kw, "UPDATE")
         || ieq(first_kw, "DELETE") || ieq(first_kw, "DROP") || ieq(first_kw, "ALTER")
         || ieq(first_kw, "TRUNCATE") || ieq(first_kw, "VACUUM") || ieq(first_kw, "CHECKPOINT")
@@ -379,7 +437,7 @@ void wsql_literal(const LiteralIn& in, Out& out) {
         return;
     }
 
-    // Full lexical pass: check balanced parentheses, terminated strings/identifiers, and $1..$N params.
+    // Full lexical pass: check balanced parentheses, terminated strings/identifiers, dollar-quotes, and $1..$N params.
     i = 0;
     int paren_depth = 0;
     u32 max_param = 0;
@@ -408,6 +466,12 @@ void wsql_literal(const LiteralIn& in, Out& out) {
             }
             continue;
         }
+        if (is_ident_start(c)) {
+            // Scan full SQL identifier (may contain '$' such as foo$1) so embedded '$1' is not a bind param.
+            ++i;
+            while (i < n && (is_ident_char(sql[i]) || sql[i] == '$')) ++i;
+            continue;
+        }
         if (c == '(') { ++paren_depth, ++i; continue; }
         if (c == ')') {
             if (paren_depth == 0) {
@@ -418,18 +482,24 @@ void wsql_literal(const LiteralIn& in, Out& out) {
             continue;
         }
         if (c == '$') {
-            if (i + 1 < n && sql[i + 1] == '$') {
-                // Dollar-quoted body (e.g. LANGUAGE CPP AS $$ ... $$)
-                u32 start = i;
-                usize end = sql.find("$$", i + 2);
-                if (end == StringView::npos) {
-                    out.error(start, "unterminated $$ body in wsql literal", 2);
-                    return;
+            u32 pstart = i;
+            // Support both $$ ... $$ and PostgreSQL tagged dollar-quoted strings $tag$ ... $tag$.
+            if (i + 1 < n && (sql[i + 1] == '$' || is_ident_start(sql[i + 1]))) {
+                u32 j = i + 1;
+                while (j < n && is_ident_char(sql[j])) ++j;
+                if (j < n && sql[j] == '$') {
+                    StringView delim = sql.substr(pstart, j - pstart + 1);
+                    usize end = sql.find(delim, j + 1);
+                    if (end == StringView::npos) {
+                        out.error(pstart, "unterminated dollar-quoted string " + String(delim) + " in wsql literal",
+                                  u32(delim.size()));
+                        return;
+                    }
+                    i = u32(end + delim.size());
+                    continue;
                 }
-                i = u32(end + 2);
-                continue;
             }
-            u32 pstart = i++;
+            ++i;
             if (i >= n || sql[i] < '0' || sql[i] > '9') {
                 out.error(pstart, "invalid SQL parameter placeholder (expected $1, $2, ...)", 1);
                 return;
@@ -441,6 +511,10 @@ void wsql_literal(const LiteralIn& in, Out& out) {
                     out.error(pstart, "SQL parameter index exceeds limit (1024)", i - pstart);
                     return;
                 }
+            }
+            if (i < n && is_ident_start(sql[i])) {
+                out.error(pstart, "invalid SQL parameter placeholder", i - pstart + 1);
+                return;
             }
             if (idx == 0) {
                 out.error(pstart, "SQL parameter indices are 1-based ($0 is invalid)", i - pstart);

@@ -2,10 +2,42 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 long __ftl_tls_info[5] = {1, 1, 1, 64, 1};
+unsigned long __ftl_wjit_mod_id;
+void* __warpcc_jit_tls_get(unsigned long mod_id, const long* tls_info);
+char** __warpcc_jit_environ(void);
+void* __warpcc_jit_aligned_alloc(unsigned long al, unsigned long n);
+long __warpcc_jit_thread_spawn(unsigned long mod_id, void* arg, long stack) {
+  (void)mod_id, (void)arg, (void)stack;
+  return -38;
+}
+void __warpcc_jit_thread_exit(void) {}
+__attribute__((noinline)) void* __ftl_wjit_tls_get(void) {
+  return __warpcc_jit_tls_get(__ftl_wjit_mod_id, __ftl_tls_info);
+}
+void* __ftl_wjit_aligned(unsigned long al, unsigned long n) {
+  return __warpcc_jit_aligned_alloc(al, n);
+}
+void __ftl_wjit_init_env(void) {
+  extern char** environ;
+  if (!environ) environ = __warpcc_jit_environ();
+}
+void __ftl_wjit_fini(void) {
+  if (__ftl_statics_hook) {
+    __ftl_statics_hook();
+    __ftl_statics_hook = 0;
+  }
+  if (__ftl_atexit_hook) __ftl_atexit_hook();
+  if (__ftl_fflush_hook) __ftl_fflush_hook();
+}
 void __ftl_ssp_init(void) {
   const unsigned char* r = (const unsigned char*)__ftl_auxval(25);
   unsigned long c = 0;
-  for (int i = 1; r && i < 8; i++) c |= (unsigned long)r[i] << (8 * i);
+  if (r) {
+    for (int i = 1; i < 8; i++) c |= (unsigned long)r[i] << (8 * i);
+  } else {
+    __builtin_syscall(__FTL_NR_getrandom, (long)&c, 8, 0);
+    c &= ~0xFFUL;
+  }
   ((unsigned long*)__ftl_tls_info[2])[5] = c;
 }
 long __ftl_futex_wait(volatile void* a, int v);

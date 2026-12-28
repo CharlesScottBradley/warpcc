@@ -2922,6 +2922,10 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         f->reachable = f == m.main || f->name == "__ftl_exit"
             || (!target_start_hook.empty() && f->name == target_start_hook)
             || (stack_protector && (f->name == "__stack_chk_fail" || f->name == "__ftl_ssp_init"))
+            || (m.shared
+                && (f == m.global_init || f->name == "__ftl_wjit_fini" || f->name == "__ftl_shared_fini"
+                    || f->name == "__ftl_wjit_init_env" || f->name == "__ftl_wjit_tls_get"
+                    || f->name == "__ftl_shared_tls_get"))
             || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal));
         if (f->reachable) work.push_back(f);
     }

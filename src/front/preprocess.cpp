@@ -2919,7 +2919,16 @@ struct Preprocessor {
                 String text = "omp";
                 for (const Token& tk : ex) {
                     text += ' ';
-                    text += tk.kind == Tok::StrLit ? "\"" + lx.strings[tk.str] + "\"" : String(spell(tk));
+                    if (tk.kind == Tok::StrLit) {
+                        text += '"';
+                        for (char ch : lx.strings[tk.str]) {
+                            if (ch == '\\' || ch == '"') text += '\\';
+                            text += ch;
+                        }
+                        text += '"';
+                    } else {
+                        text += String(spell(tk));
+                    }
                 }
                 pragma_operator(at, std::move(text));
             } else if (!at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_gcc

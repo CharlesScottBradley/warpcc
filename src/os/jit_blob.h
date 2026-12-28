@@ -1,6 +1,6 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Charles Scott Bradley
-// Shared WJIT0001 relocatable JIT blob format and --jit-server wire protocol
+// Shared WJIT0002 relocatable JIT blob format and --jit-server wire protocol
 // between warpcc's additive emitter and the libwarpcc host loader.
 
 #pragma once
@@ -10,7 +10,7 @@
 
 namespace warpcc_wjit {
 
-static constexpr uint64_t kWjitMagic = 0x3130303054494A57ULL; // "WJIT0001" little-endian
+static constexpr uint64_t kWjitMagic = 0x3230303054494A57ULL; // "WJIT0002" little-endian
 static constexpr uint32_t kSrvReqMagic = 0x51524A57U;         // "WJRQ"
 static constexpr uint32_t kSrvRespMagic = 0x53524A57U;        // "WJRS"
 static constexpr uint32_t kNoOffset = 0xFFFFFFFFU;
@@ -27,7 +27,13 @@ enum WjitOs : uint16_t {
 
 enum WjitFlags : uint32_t {
     WJIT_FLAG_HAS_INIT = 1u << 0,
-    WJIT_FLAG_HAS_TLS_KEY = 1u << 1,
+    WJIT_FLAG_HAS_FINI = 1u << 1,
+    WJIT_FLAG_HAS_MOD_ID = 1u << 2,
+};
+
+enum WjitImportFlags : uint32_t {
+    WJIT_IMP_RUNTIME_OS = 1u << 0,
+    WJIT_IMP_USER_HOST = 1u << 1,
 };
 
 enum WjitSeg : uint8_t {
@@ -57,21 +63,24 @@ struct WjitHeader {
     uint32_t rodata_align;
     uint32_t data_size;
     uint32_t bss_size;
+    uint32_t rw_align;
     uint32_t init_offset;
-    uint32_t tcb_offset;
-    uint32_t tls_key_offset;
+    uint32_t fini_offset;
+    uint32_t mod_id_offset;
     uint32_t n_imports;
     uint32_t n_exports;
     uint32_t n_code_relocs;
     uint32_t n_data_relocs;
     uint32_t strtab_size;
+    uint32_t reserved0;
 };
-static_assert(sizeof(WjitHeader) == 72, "WjitHeader must be 72 bytes with zero padding");
+static_assert(sizeof(WjitHeader) == 80, "WjitHeader must be 80 bytes with zero padding");
 
 struct WjitImport {
     uint32_t name_off;
+    uint32_t flags;
 };
-static_assert(sizeof(WjitImport) == 4, "WjitImport must be 4 bytes");
+static_assert(sizeof(WjitImport) == 8, "WjitImport must be 8 bytes");
 
 struct WjitExport {
     uint32_t name_off;

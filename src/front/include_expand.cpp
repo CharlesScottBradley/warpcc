@@ -163,6 +163,7 @@ bool file_exists(const String& path) { return !file_id(path).empty(); }
 struct IncludeFiles {
     Vec<String> dirs;
     usize quote_dirs = 0;
+    bool allow_host_includes = true;
     UnorderedMap<String, String> exists_cache{};
     UnorderedMap<String, String> canon_cache{};
     UnorderedMap<String, usize> sizes{};
@@ -198,6 +199,7 @@ struct IncludeFiles {
         String n(name);
         if (at) *at = -1;
         if (n.empty()) return "";
+        if (!allow_host_includes) return "";
         if (n[0] == '/') return exists(n) ? n : "";
         if (!angle && from < 0)
             if (String path = dir + n; exists(path)) return path;

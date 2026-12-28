@@ -939,41 +939,67 @@ static Vec<i32> identical_functions(const Module& m) {
     return rep_of;
 }
 
-static void lower_shared_linux_tls(Module& m) {
-    if constexpr (!target_os_linux) return;
-    if (!m.indirect_linux_tls || none_of(m.globals, [](const Global& g) { return g.tls; })) return;
+static void lower_shared_tls(Module& m) {
+    if constexpr (!target_os_linux && !target_os_macos) return;
+    if (!m.indirect_tls || none_of(m.globals, [](const Global& g) { return g.tls; })) return;
     Function* tls_fn = nullptr;
     for (Function* f : m.funcs)
-        if (f->is_runtime && f->name == "__ftl_shared_tls_get") {
+        if (f->is_runtime && f->name == "__ftl_wjit_tls_get") {
             tls_fn = f;
             break;
         }
+    if (!tls_fn) {
+        for (Function* f : m.funcs)
+            if (f->is_runtime && f->name == "__ftl_shared_tls_get") {
+                tls_fn = f;
+                break;
+            }
+    }
     if (!tls_fn) return;
     for (Function* f : m.funcs) {
-        if (f == tls_fn || f->blocks.empty()) continue;
-        bool changed = false;
+        if (f == tls_fn || f->name == "__ftl_shared_tls_get" || f->name == "__ftl_wjit_tls_get"
+            || f->blocks.empty())
+            continue;
+        bool has_tls = false;
+        for (Block* b : f->blocks) {
+            for (Inst* ga : b->insts) {
+                if (ga->op == Op::GlobalAddr && ga->imm >= 0 && usize(ga->imm) < m.globals.size()
+                    && m.globals[ga->imm].tls) {
+                    has_tls = true;
+                    break;
+                }
+            }
+            if (has_tls) break;
+        }
+        if (!has_tls) continue;
+        // Hoist a single TLS base lookup into the function entry block (after Arg/Alloca)
+        // so hot loops never invoke __ftl_shared_tls_get per iteration.
+        Block* entry = f->blocks[0];
+        usize ins_at = 0;
+        while (ins_at < entry->insts.size()
+               && (entry->insts[ins_at]->op == Op::Arg || entry->insts[ins_at]->op == Op::Alloca))
+            ++ins_at;
+        Inst* base = f->new_inst(Op::Call, Ty::I64);
+        base->callee = tls_fn;
+        entry->insert_at(ins_at, base);
         for (Block* b : f->blocks) {
             for (usize k = 0; k < b->insts.size(); ++k) {
                 Inst* ga = b->insts[k];
                 if (ga->op != Op::GlobalAddr || ga->imm < 0 || usize(ga->imm) >= m.globals.size()
                     || !m.globals[ga->imm].tls)
                     continue;
-                Inst* base = f->new_inst(Op::Call, Ty::I64);
-                base->callee = tls_fn;
-                b->insert_at(k, base);
                 Inst* addr = f->new_inst(Op::Add, Ty::I64);
                 addr->ops = {base, ga};
-                b->insert_at(k + 2, addr);
+                b->insert_at(k + 1, addr);
                 for (Block* ub : f->blocks)
                     for (Inst* u : ub->insts)
                         if (u != addr)
                             for (Inst*& op : u->ops)
                                 if (op == ga) op = addr;
-                k += 2;
-                changed = true;
+                ++k;
             }
         }
-        if (changed) f->lowered_scan = 0;
+        f->lowered_scan = 0;
     }
 }
 
@@ -990,7 +1016,6 @@ static void memo_lookup(Module& m, FunctionSink* sink, int level) {
 }
 
 void optimize(Module& m, int level, FunctionSink* sink) {
-    lower_shared_linux_tls(m);
     auto mark_allocators = [&] {
         bool own_malloc = any_of(m.funcs, [](const Function* f) {
             return (!f->is_runtime || f->user_body) && !f->blocks.empty() && f->name == "malloc";
@@ -1003,6 +1028,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
     };
     m.optimize_size = level == 2;
     bool coroutines = split_coroutines(m, level);
+    lower_shared_tls(m);
     mark_allocators();
     for (const Function* f : m.funcs)
         if ((!f->is_runtime || f->user_body) && !f->blocks.empty()

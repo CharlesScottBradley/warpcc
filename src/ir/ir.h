@@ -862,7 +862,7 @@ struct Module {
     bool fma = false;
     bool avx512 = false;
     u64 isa = 0;
-    bool indirect_linux_tls = false;
+    bool indirect_tls = false;
     bool null_checks = false;
     bool optimize_size = false;
     bool profiled = false;
