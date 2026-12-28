@@ -19,6 +19,9 @@
 
 #include "backend/backend.h"
 #include "os/dyn_import.h"
+#if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
+#include "os/jit_server.h"
+#endif
 #include "front/libimage.h"
 #include "plugin/emit.h"
 #include "plugin/load.h"
@@ -271,6 +274,7 @@ struct Options {
     u8 pic = 0, pie = 0;
     bool reactor = false;
     bool shared = false;
+    bool emit_jit_blob = false;
     bool openmp = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
@@ -1265,6 +1269,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--param" && i + 1 < argc) ++i;
         else if (a.starts_with("--param=")) continue;
         else if (a == "-shared" || a == "-dynamiclib") o.shared = true;
+        else if (a == "--emit-jit-blob") o.emit_jit_blob = o.shared = true;
         else if (a == "-install_name" && i + 1 < argc) o.install_name = argv[++i];
         else if (a == "-rpath" && i + 1 < argc) o.rpaths.push_back(argv[++i]);
         else if (a == "-pg" || a == "--coverage")
@@ -3332,6 +3337,20 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 }
             }
         }
+        if (opt.emit_jit_blob) {
+            auto number = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
+            for (Func* f : prog.funcs) {
+                if (f->body || f->runtime || f->implicit || f->va || prog.host_names.contains(f)) continue;
+                if (!(f->extern_c || f->c_linkage || !cxx)) continue;
+                if (!(f->ty->base->kind == TypeKind::Void || number(f->ty->base))) continue;
+                if (!std::ranges::all_of(f->ty->params, number)) continue;
+                StringView n = interner().name(f->name);
+                if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                if (n.empty() || n.starts_with("__ftl_") || n.starts_with("__builtin_")) continue;
+                prog.host_names[f][0] = interner().intern("host") + 1;
+                prog.host_names[f][1] = interner().intern(n) + 1;
+            }
+        }
         if (opt.shared) {
             UnorderedSet<String> seen_exp;
             for (Func* f : prog.funcs) {
@@ -3562,7 +3581,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (cache_session) cache_session->inputs_done();
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
+    Ftl::Backend::emit_jit_blob_mode = opt.emit_jit_blob;
     exe.write(opt.output.c_str());
+    Ftl::Backend::emit_jit_blob_mode = false;
     Ftl::output_copy = nullptr;
     if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
     {
@@ -3786,6 +3807,15 @@ int main_on_large_stack(int argc, char** argv) {
     auto [rsp_argc, rsp_argv] = expand_response_files(argc, argv);
     argc = rsp_argc, argv = rsp_argv;
     if (argc >= 2 && std::strcmp(argv[1], "help") == 0) help(argc > 2 ? argv[2] : nullptr);
+#if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
+    if (argc >= 2 && std::strcmp(argv[1], "--jit-server") == 0) {
+        auto [lib_img, lib_img_size] = library_image();
+        return Ftl::JitServer::serve_loop(lib_img, lib_img_size, [](int child_argc, char** child_argv) -> int {
+            Options opt = parse_args(child_argc, child_argv);
+            return compile_main(opt);
+        });
+    }
+#endif
     if (argc >= 2 && std::strcmp(argv[1], "run") == 0) return Run::main(argc, argv, 2, false);
     if (argc >= 2 && std::strcmp(argv[1], "upgrade") == 0)
         return argc > 2 && (!std::strcmp(argv[2], "--help") || !std::strcmp(argv[2], "-h")) ? Upgrade::help()

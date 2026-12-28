@@ -116,11 +116,15 @@
 #endif
 #if defined(FTL_OS_LINUX) || defined(FTL_OS_WINDOWS)
 #include "os/dwarf.cpp"
+#if !defined(FTL_OS_WINDOWS)
+#include "os/jit_blob.cpp"
+#endif
 #include "os/linux/elf.cpp"
 #elif defined(FTL_OS_WASI)
 #include "os/wasi/wasm.cpp"
 #elif defined(FTL_OS_MACOS)
 #include "os/dwarf.cpp"
+#include "os/jit_blob.cpp"
 #include "os/macos/macho.cpp"
 #endif
 #include "driver/cache.cpp"

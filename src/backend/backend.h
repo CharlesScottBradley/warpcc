@@ -204,6 +204,9 @@ struct StartFixups {
     [[nodiscard]] bool relocates() const { return words || odd; }
 };
 StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
+inline bool emit_jit_blob_mode = false;
+inline int jit_blob_out_fd = -1;
+void write_jit_blob(const char* path, LinkImage& img, IR::Module& m);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
 
 String object_file(const String& payload);

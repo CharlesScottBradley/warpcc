@@ -1,6 +1,6 @@
 # warpcc
 
-An open-source (MIT) C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.0`) adding pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` capability gate and `warpdb_schema`), and multi-slot large-allocation caching.
+An open-source (MIT) C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.0`) adding `libwarpcc` zero-disk in-process W^X JIT compilation (`WJIT0001` + `--jit-server`), pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` capability gate and `warpdb_schema`), and multi-slot large-allocation caching.
 
 > **Trademark and License Notice:** `warpcc` is an independent, modified fork of FTLC (`MIT License`, Copyright (c) 2026 Rysana, Inc.). Per Rysana's trademark policy, this modified distribution uses the distinct name `warpcc`. All upstream MIT and third-party notices in [LICENSE](LICENSE) are preserved intact, and all new modular C++23 subsystems are released under the same MIT License (`Copyright (c) 2026 Charles Scott Bradley`).
 
@@ -8,32 +8,37 @@ An open-source (MIT) C++23 compiler fork of [rysana-os/ftlc](https://github.com/
 
 ## Upstream `0.5.0` Alignment
 
-When rebasing onto upstream `rysana-os/ftlc 0.5.0`, earlier `warpcc` custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) were dropped because upstream `0.5.0` now provides native ARM64 NEON auto-vectorization (`neon_form.h`, `vectorize_bytes.h`, `loopcarry.cpp`), integer and floating-point `ccmp`/`fccmp`, non-clobbering LSE atomics with memory ordering, scalar FMA, and profile-guided register allocation. This keeps `warpcc`'s diff against upstream `0.5.0` small, clean, and strictly orthogonal.
+When rebasing onto upstream `rysana-os/ftlc 0.5.0`, earlier `warpcc` custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) were dropped because upstream `0.5.0` now provides native ARM64 NEON auto-vectorization (`neon_form.h`, `vectorize_bytes.h`, `loopcarry.cpp`), integer and floating-point `ccmp`/`fccmp`, non-clobbering LSE atomics with memory ordering, scalar FMA, and profile-guided register allocation. All `libwarpcc` additions live outside `src/front/`, `src/ir/`, `src/arch/`, and `src/support/`, keeping future upstream merges clean.
 
 ---
 
 ## Added Subsystems
 
-1. **Shared Libraries and Dynamic Loading (`-shared` / `-dynamiclib`, `dlopen`/`dlsym`/`dlclose`/`dlerror`/`dladdr`)**
+1. **Zero-Disk In-Process C++23 JIT (`libwarpcc`, `WJIT0001`, `--emit-jit-blob`, `--jit-server`)**
+   - **Binary Format ([src/os/jit_blob.h](src/os/jit_blob.h), [src/os/jit_blob.cpp](src/os/jit_blob.cpp)):** Emits compact position-independent `WJIT0001` blobs containing `code`, `rodata`, `data`, `bss` size, `init_offset`, `tcb_offset`, macOS `tls_key_rw_off`, imports, exports (functions and data globals), code relocations (`A64Call26`, `A64AdrPage21`, `A64Lo12`, `A64MovTpOff32`, `A64TpSub12` on ARM64; `CallRel32`, `CallRel32Off`, `Rel32`, `TableRel32`, `FuncTable64`, `TpOff32`, `ImageOff32`, `ImageMark::Base` on x86-64), 64-bit internal data relocations, and a NUL-terminated string table.
+   - **Pre-Warmed Compiler Zygote ([src/os/jit_server.h](src/os/jit_server.h)):** `warpcc --jit-server` faults the embedded `libimage` pages once, then forks a copy-on-write child per compile request and streams C++23 source, `WJIT0001` machine code, and JSON diagnostics strictly over kernel pipes with zero temporary files and complete process isolation.
+   - **Host W^X Loader and C ABI ([include/warpcc_jit.h](include/warpcc_jit.h), [src/jit/warpcc_jit.cpp](src/jit/warpcc_jit.cpp)):** Builds `build/libwarpcc.{dylib,so}` and `build/libwarpcc.a` with zero external link dependencies beyond libc, pthread, and dl. Validates every header field, offset, bounds check, and string table entry before mapping. Uses sanctioned `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` + adjacent RW slab + `pthread_key_delete` cleanup on Apple Silicon macOS, and contiguous `mmap` (`PROT_READ|PROT_WRITE`) transitioning to `mprotect(PROT_READ|PROT_EXEC)` + `__builtin___clear_cache` on Linux. Resolves host callbacks via explicit `WarpccHostSym` tables with `dlsym(RTLD_DEFAULT, ...)` fallback and 16-byte direct veneers. See [LIBWARPCC_VERDICT.md](LIBWARPCC_VERDICT.md) for measured latencies and sanitizer verification.
+
+2. **Shared Libraries and Dynamic Loading (`-shared` / `-dynamiclib`, `dlopen`/`dlsym`/`dlclose`/`dlerror`/`dladdr`)**
    - **Apple Silicon macOS (`a64-macos`):** Emits ad-hoc-signed `MH_DYLIB` (`LC_ID_DYLIB`, `__DATA_CONST,__mod_init_func` for C++ global constructors and TLS init, `LC_DYLD_INFO_ONLY` rebase/bind/export trie, and external `nlist` symbols for exported functions and `extern "C"` data globals). Wires real `dlopen`/`dlsym`/`dlclose`/`dlerror`/`dladdr` through `libSystem.B.dylib` with `RTLD_*` flag translation, and supports 7 integer args in A64 `__ftl_fnptr_raw`.
    - **Linux ELF (`a64-linux`, `x64-linux`):** Modular dynamic ELF64 emitter ([src/os/linux/elf_dyn.h](src/os/linux/elf_dyn.h)) emitting pure-PIC `ET_DYN` `.so` (`DT_SONAME`, `DT_INIT_ARRAY`, `DT_HASH`, `.dynsym` with `st_size` + `STT_FUNC`/`STT_OBJECT`, `.dynstr`, `.rodata`, `.data`, `.bss`, `.rela.dyn` with `R_*_RELATIVE`/`R_*_GLOB_DAT`, GOT stubs, and hard rejection of non-PIC text relocations).
    - **Glibc-safe Indirect Linux TLS (`__ftl_shared_tls_get`):** Preserves host `glibc` TCB (`tpidr_el0` / `%fs`) in Linux `.so` libraries and dynamic executables (`-lz` / `dlopen`), enabling `thread_local`, `std::thread`, C++ exceptions, and `-fopenmp` inside shared libraries loaded by `warpcc`, `g++`, or Python `ctypes`. Static executables remain 100% static zero-dependency ELF binaries.
    - **Exported Global Safety:** Protects non-const exported shared-library globals (`host_data_exports`) from `-O3` unwritten-global constant folding ([src/ir/constants.cpp](src/ir/constants.cpp)).
 
-2. **External Shared-Library and Framework Linking (`-lfoo`, `-Ldir`, `-Wl,-rpath`, `-framework`, `-F`, `-isysroot`, direct `.dylib`/`.so`)**
+3. **External Shared-Library and Framework Linking (`-lfoo`, `-Ldir`, `-Wl,-rpath`, `-framework`, `-F`, `-isysroot`, direct `.dylib`/`.so`)**
    - Zero-dependency C++23 symbol loader ([src/os/dyn_import.h](src/os/dyn_import.h)) parsing thin and universal Mach-O `.dylib`, Apple `.tbd` v3/v4 SDK stubs with recursive `reexported-libraries:` resolution, and 64-bit ELF `.so` (plus GNU ld `GROUP`/`INPUT`/`AS_NEEDED` scripts).
    - Emits `LC_LOAD_DYLIB` + `LC_RPATH` (macOS) and `PT_INTERP` + `DT_NEEDED` + `DT_RUNPATH` + GOT stubs (Linux) without invoking an external linker.
 
-3. **Native OpenMP 4.5 (`-fopenmp`, `#pragma omp ...`, `_Pragma("omp ...")`, `<omp.h>`)**
+4. **Native OpenMP 4.5 (`-fopenmp`, `#pragma omp ...`, `_Pragma("omp ...")`, `<omp.h>`)**
    - Post-preprocess token-stream C++23 rewriter ([src/front/omp_rewrite.h](src/front/omp_rewrite.h)) supporting `parallel`, `for [simd]`, `parallel for [simd]`, `sections`, `single`, `master`/`masked`, `barrier`, `critical`, `atomic`, `flush`, `simd`, `task`, `taskwait`, schedules (`static`, `dynamic`, `guided`, `auto`, `runtime`), `collapse(N)`, and multi-variable reductions.
    - Lock-free hardware `#pragma omp atomic` ([src/rt/prelude/omp.hpp](src/rt/prelude/omp.hpp)) and zero-dependency embedded futex/ulock persistent thread-pool runtime with Dekker spin-aware wakeups ([src/rt/runtime/omp.c](src/rt/runtime/omp.c)).
 
-4. **10 Built-In Compile-Time Plugins (`-DFTLC_PLUGINS`)**
+5. **10 Built-In Compile-Time Plugins (`-DFTLC_PLUGINS`)**
    - Includes all 8 upstream FTLC `0.5.0` MIT plugins (`csv`, `json`, `layout`, `re` Thompson-DFA regex, `si`, `soa`, `sql`, `toml`) plus 2 WarpDB MIT plugins:
      - `plugins/warpdb/udf_guard.cpp`: Compile-time `[[warpdb::udf]]` capability gate auditing the transitive call graph, global/static constructors, UDAF State constructors/destructors/member initializers, and rejecting forbidden syscalls, inline assembly, raw pointer casts, volatile/atomic operations, external I/O, and unallowlisted callees before code generation (31/31 adversarial vectors blocked at compile time).
      - `plugins/warpdb/warpdb_schema.cpp`: Schema provider and `wsql` typed SQL literal validator against `.warpdb` table metadata at compile time.
 
-5. **Allocator Large-Buffer Cache Tuning (`src/rt/runtime/malloc.c`)**
+6. **Allocator Large-Buffer Cache Tuning (`src/rt/runtime/malloc.c`)**
    - Expands `__ftl_big_cache` from 2 to 4 best-fit per-thread slots and raises active-cycling `__ftl_purge_shift` ceiling from 2 to 4 to reduce mmap/munmap churn during multi-threaded analytical queries.
 
 ---
@@ -41,14 +46,16 @@ When rebasing onto upstream `rysana-os/ftlc 0.5.0`, earlier `warpcc` custom ARM6
 ## Building and Testing (C++23)
 
 ```sh
-make             # auto-bootstraps FTLC 0.5.0 if needed and builds native build/warpcc for the current host
-make all         # builds a64-macos, a64-linux, and x64-linux with 0 warnings
-make test-macos  # compiles and runs the C++23 verification suite on Apple Silicon macOS
-make test-linux  # compiles and runs the C++23 verification suite on ARM64/x64 Linux
+make              # auto-bootstraps FTLC 0.5.0 if needed and builds native build/warpcc
+make libjit       # builds build/libwarpcc.{dylib,so} and build/libwarpcc.a
+make all          # builds a64-macos, a64-linux, x64-linux, and libjit with 0 warnings
+make test-libjit  # runs the 32-check C++ libwarpcc suite and Python ctypes C-ABI check
+make test-macos   # compiles and runs the 54-check C++23 suite on Apple Silicon macOS
+make test-linux   # compiles and runs the 50-check C++23 suite on ARM64/x64 Linux
 ```
 
-## Verification Summary (`FTLC 0.5.0` Base)
+## Verification Summary (`FTLC 0.5.0` Base + `libwarpcc` v0.1)
 
-- **Apple Silicon macOS (18 cores):** Full C++23 verification suite passing (shared libraries via `warpcc`/`clang++`/`python3 ctypes`, `-liconv` + `-framework CoreFoundation`, `-lz`, `-lsqlite3`, `DYN_OMP_COMBO`, `OMP_STRESS` at `-O0`/`-O3` + separate `-c`, upstream `0.5.0` ARM64 NEON + `ccmp` + `--diff-opt` regression checks, all 10 built-in plugins + 31/31 compile-time UDF capability rejections, and bit-exact `stage2 == stage3` self-host reproducibility).
-- **ARM64 Linux (20 cores):** Full C++23 verification suite passing (shared `.so` with `DF_1_NODELETE` via `warpcc`/`g++`/`python3 ctypes`, multi-`.so` + `-lz` + `-Wl,-rpath,$ORIGIN`, `DYN_OMP_COMBO`, `OMP_STRESS` at `-O0`/`-O3`, upstream `0.5.0` ARM64 NEON + `ccmp` + `--diff-opt` checks, all 10 plugins + 31/31 UDF rejections, and bit-exact `stage2 == stage3` self-host reproducibility).
-- **x86-64 Linux (`x64-linux`):** Zero-warning `-Werror` cross-build verified alongside `a64-macos` and `a64-linux`.
+- **Apple Silicon macOS (18 cores):** `54/54` compiler/runtime tests, `32/32` `libwarpcc` JIT tests (`1.44 ms` cold median, `2.58 ms` 50k-row analytical kernel, `10.6 us` cached reload), Python `ctypes` C-ABI test, UBSan clean (`0` findings), and bit-exact `stage2 == stage3` self-host reproducibility (`23,858,864` bytes).
+- **ARM64 Linux (20 cores):** `50/50` compiler/runtime tests, `32/32` `libwarpcc` JIT tests (`2.20 ms` cold median, `3.00 ms` 50k-row analytical kernel, `11.2 us` cached reload), Python `ctypes` C-ABI test, ASan + UBSan clean (`0` findings), and bit-exact `stage2 == stage3` self-host reproducibility (`22,917,728` bytes).
+- **x86-64 Linux (`x64-linux`):** Zero-warning `-Werror` cross-build verified alongside `a64-macos` and `a64-linux`; `32/32` live `libwarpcc` JIT tests, Python `ctypes`, and UBSan (`0` findings) verified in a `linux/amd64` container.

@@ -137,6 +137,7 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 }
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+    if (emit_jit_blob_mode) { write_jit_blob(path, img, m); return; }
     const u64 image_base = img.shared ? 0 : Ftl::Backend::image_base;
     usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
     u64 text_addr = image_base + text_off;

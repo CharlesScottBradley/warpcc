@@ -9,18 +9,38 @@ HOST_ARCH     := $(shell uname -m)
 ifeq ($(HOST_OS):$(HOST_ARCH),Darwin:arm64)
   HOST_TARGET := a64-macos
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_MACOS
+  HOST_CXX    ?= clang++
+  LIBJIT_SO   := build/libwarpcc.dylib
+  LIBJIT_LD   := -dynamiclib -install_name @rpath/libwarpcc.dylib
+  LIBJIT_RPATH := -Wl,-rpath,@executable_path
 else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:aarch64)
   HOST_TARGET := a64-linux
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char
+  HOST_CXX    ?= g++
+  LIBJIT_SO   := build/libwarpcc.so
+  LIBJIT_LD   := -shared -Wl,-soname,libwarpcc.so -ldl
+  LIBJIT_RPATH := -Wl,-rpath,'$$ORIGIN'
 else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:arm64)
   HOST_TARGET := a64-linux
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char
+  HOST_CXX    ?= g++
+  LIBJIT_SO   := build/libwarpcc.so
+  LIBJIT_LD   := -shared -Wl,-soname,libwarpcc.so -ldl
+  LIBJIT_RPATH := -Wl,-rpath,'$$ORIGIN'
 else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:x86_64)
   HOST_TARGET := x64-linux
   HOST_DEFS   := -DFTL_ARCH_X64 -DFTL_OS_LINUX
+  HOST_CXX    ?= g++
+  LIBJIT_SO   := build/libwarpcc.so
+  LIBJIT_LD   := -shared -Wl,-soname,libwarpcc.so -ldl
+  LIBJIT_RPATH := -Wl,-rpath,'$$ORIGIN'
 else
   HOST_TARGET := a64-macos
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_MACOS
+  HOST_CXX    ?= clang++
+  LIBJIT_SO   := build/libwarpcc.dylib
+  LIBJIT_LD   := -dynamiclib -install_name @rpath/libwarpcc.dylib
+  LIBJIT_RPATH := -Wl,-rpath,@executable_path
 endif
 
 BOOTSTRAP  ?= ./build/ftlc-bootstrap
@@ -28,7 +48,7 @@ TOOL_FLAGS := -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter
 FLAGS      := $(TOOL_FLAGS) -Werror
 PLUG_FLAGS := -DFTLC_PLUGINS -Iplugins
 
-.PHONY: host all bootstrap mkembed macos linux-a64 linux-x64 test-macos test-linux
+.PHONY: host all libjit test-libjit bootstrap mkembed macos linux-a64 linux-x64 test-macos test-linux
 
 # Default target: build native build/warpcc for the current host OS/arch
 host: bootstrap mkembed
@@ -53,7 +73,13 @@ host: bootstrap mkembed
 		./build/warpcc $(FLAGS) $$memo $(PLUG_FLAGS) $(HOST_DEFS) -Isrc -Ibuild/gen/$(HOST_TARGET) src/unity.cpp -o build/warpcc; \
 	fi
 
-all: macos linux-a64 linux-x64
+all: macos linux-a64 linux-x64 libjit
+
+libjit:
+	@mkdir -p build
+	$(HOST_CXX) -std=c++23 -O3 -fPIC -Wall -Wextra -Werror -Iinclude -Isrc -c src/jit/warpcc_jit.cpp -o build/warpcc_jit.o
+	$(HOST_CXX) -std=c++23 -O3 -fPIC $(LIBJIT_LD) build/warpcc_jit.o -o $(LIBJIT_SO) -pthread
+	ar rcs build/libwarpcc.a build/warpcc_jit.o
 
 bootstrap:
 	@mkdir -p build
@@ -100,6 +126,11 @@ linux-x64: host
 	./build/mkimage-x64-linux build/gen/x64-linux/libimage.bin build/gen/x64-linux/libimage_embed.cpp
 	./build/warpcc $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/unity.cpp -o build/cross-x64-linux
 	./build/cross-x64-linux $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/unity.cpp -o build/x64-linux/warpcc
+
+test-libjit: host libjit
+	$(HOST_CXX) -std=c++23 -O2 -Wall -Wextra -Werror -Iinclude -Isrc tests_warpcc/test_libwarpcc_jit.cpp -Lbuild -lwarpcc $(LIBJIT_RPATH) -pthread -o build/test_libwarpcc_jit
+	./build/test_libwarpcc_jit ./build/warpcc
+	python3 tests_warpcc/test_libwarpcc_ctypes.py $(LIBJIT_SO) ./build/warpcc
 
 test-macos: macos
 	./build/warpcc -std=c++23 -O3 tests_warpcc/run_suite.cpp -o tests_warpcc/run_suite

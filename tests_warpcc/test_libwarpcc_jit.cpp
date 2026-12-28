@@ -1,0 +1,583 @@
+// MIT License, see LICENSE
+// Copyright (c) 2026 Charles Scott Bradley
+// Comprehensive functional, security, concurrency, fuzz, leak, and latency test suite for libwarpcc.
+
+#include "warpcc_jit.h"
+#include "os/jit_blob.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <numeric>
+#include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* name, const std::string& detail = {}) {
+    if (cond) {
+        ++g_pass;
+        std::printf("  [PASS] %s%s%s\n", name, detail.empty() ? "" : ": ", detail.c_str());
+    } else {
+        ++g_fail;
+        std::printf("  [FAIL] %s%s%s\n", name, detail.empty() ? "" : ": ", detail.c_str());
+    }
+}
+
+int count_open_fds() {
+#if defined(__APPLE__)
+    const char* dir_path = "/dev/fd";
+#else
+    const char* dir_path = "/proc/self/fd";
+#endif
+    DIR* d = ::opendir(dir_path);
+    if (!d) return -1;
+    int count = 0;
+    while (::readdir(d)) ++count;
+    ::closedir(d);
+    return count;
+}
+
+// Host C callback symbols bound explicitly via WarpccHostSym (simulating Postgres fmgr / WarpDB HostCtx)
+extern "C" int64_t test_host_scale_add(int64_t a, int64_t b, int64_t factor) {
+    return (a + b) * factor + 7;
+}
+
+extern "C" double test_host_decay_weight(double x, double k) {
+    return std::exp(-k * x);
+}
+
+WarpccJitMod* must_compile_load(
+    WarpccJitCtx* ctx,
+    const char* src,
+    const WarpccHostSym* syms = nullptr,
+    size_t n_syms = 0) {
+    char* diag = nullptr;
+    WarpccJitMod* mod = warpcc_jit_compile_and_load(ctx, src, std::strlen(src), syms, n_syms, &diag);
+    if (!mod) {
+        std::fprintf(stderr, "    compile/load error: %s\n", diag ? diag : "<null>");
+    }
+    if (diag) warpcc_jit_free(diag);
+    return mod;
+}
+
+double bench_subprocess_cold_ms(const char* warpcc_bin) {
+    const char* src =
+        "#include <cstdio>\n"
+        "int main() { std::printf(\"42\\n\"); return 0; }\n";
+    std::string sp = "/tmp/warpcc_jit_sub_bench.cpp";
+    std::string bp = "/tmp/warpcc_jit_sub_bench.bin";
+    {
+        FILE* f = std::fopen(sp.c_str(), "wb");
+        if (!f) return -1.0;
+        std::fwrite(src, 1, std::strlen(src), f);
+        std::fclose(f);
+    }
+    std::vector<double> ts;
+    for (int it = 0; it < 3; ++it) {
+        ::unlink(bp.c_str());
+        auto t0 = Clock::now();
+#if defined(__linux__)
+        std::string cmd = std::string(warpcc_bin) + " -std=c++23 -O3 -march=native --cache=off " + sp + " -o " + bp + " && " + bp + " >/dev/null";
+#else
+        std::string cmd = std::string(warpcc_bin) + " -std=c++23 -O3 --cache=off " + sp + " -o " + bp + " && " + bp + " >/dev/null";
+#endif
+        int rc = std::system(cmd.c_str());
+        double dt = ms_since(t0);
+        if (rc == 0) ts.push_back(dt);
+    }
+    ::unlink(sp.c_str());
+    ::unlink(bp.c_str());
+    if (ts.empty()) return -1.0;
+    std::sort(ts.begin(), ts.end());
+    return ts[ts.size() / 2];
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const char* warpcc_bin = (argc >= 2 && argv[1][0] != '\0') ? argv[1] : "./build/warpcc";
+    std::printf("=== libwarpcc JIT test suite (%s) ===\n", warpcc_bin);
+
+    WarpccHostSym default_syms[] = {
+        {"test_host_scale_add", reinterpret_cast<void*>(&test_host_scale_add)},
+        {"test_host_decay_weight", reinterpret_cast<void*>(&test_host_decay_weight)},
+    };
+    WarpccJitOpts opts{};
+    opts.warpcc_bin = warpcc_bin;
+    opts.opt_level = 3;
+    opts.enable_plugins = 1;
+    opts.march_native = 1;
+    opts.host_syms = default_syms;
+    opts.n_host_syms = sizeof(default_syms) / sizeof(default_syms[0]);
+
+    char* err = nullptr;
+    WarpccJitCtx* ctx = warpcc_jit_create(&opts, &err);
+    check(ctx != nullptr, "create_ctx", err ? err : "zygote ready");
+    if (err) warpcc_jit_free(err);
+    if (!ctx) return 1;
+
+    // Warm up zygote once before timing cold compiles
+    {
+        const char* warm_src = "extern \"C\" int w0(int x) { return x + 1; }\n";
+        WarpccJitMod* m = must_compile_load(ctx, warm_src);
+        check(m != nullptr, "warmup_compile");
+        if (m) {
+            auto fn = reinterpret_cast<int (*)(int)>(warpcc_jit_sym(m, "w0"));
+            check(fn && fn(41) == 42, "warmup_call");
+            warpcc_jit_unload(m);
+        }
+    }
+
+    // 1. Basic scalar/float/pointer, 10-arg ABI, globals, BSS, rodata strings, C++ static ctor
+    {
+        const char* src = R"CPP(
+#include <cstdint>
+#include <cstring>
+
+struct CounterInit {
+    int64_t base;
+    CounterInit() : base(1000) {}
+};
+static CounterInit g_ctor_init;
+static int64_t g_bss_acc = 0;
+static const char* kGreeting = "warpcc-wjit-ok";
+
+extern "C" int64_t g_exported_val = 777;
+
+extern "C" int64_t sum10(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
+                         int64_t a5, int64_t a6, int64_t a7, int64_t a8, int64_t a9) {
+    g_bss_acc += 1;
+    return g_ctor_init.base + g_bss_acc + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+}
+
+extern "C" double mix_fp(double a, double b, double c) {
+    return a * b + c;
+}
+
+extern "C" int check_greeting(const char* expect) {
+    return std::strcmp(kGreeting, expect) == 0 ? 1 : 0;
+}
+)CPP";
+        WarpccJitMod* m = must_compile_load(ctx, src);
+        check(m != nullptr, "basic_globals_ctor_compile");
+        if (m) {
+            using Sum10Fn = int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t,
+                                        int64_t, int64_t, int64_t, int64_t, int64_t);
+            auto sum10 = reinterpret_cast<Sum10Fn>(warpcc_jit_sym(m, "sum10"));
+            auto mix_fp = reinterpret_cast<double (*)(double, double, double)>(warpcc_jit_sym(m, "mix_fp"));
+            auto chk = reinterpret_cast<int (*)(const char*)>(warpcc_jit_sym(m, "check_greeting"));
+            auto exp_val = reinterpret_cast<int64_t*>(warpcc_jit_sym(m, "g_exported_val"));
+            int64_t r1 = sum10 ? sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) : -1;
+            int64_t r2 = sum10 ? sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) : -1;
+            check(r1 == 1056 && r2 == 1057, "basic_10arg_ctor_bss",
+                  "r1=" + std::to_string(r1) + " r2=" + std::to_string(r2));
+            check(mix_fp && std::fabs(mix_fp(3.5, 4.0, 2.25) - 16.25) < 1e-12, "basic_fp");
+            check(chk && chk("warpcc-wjit-ok") == 1 && chk("nope") == 0, "basic_rodata_str");
+            check(exp_val && *exp_val == 777, "basic_data_export");
+            warpcc_jit_unload(m);
+        }
+    }
+
+    // 2. Vectorized SIMD loop (-O3 NEON/AVX2)
+    {
+        const char* src = R"CPP(
+#include <cstdint>
+extern "C" double dot_f64(const double* a, const double* b, int64_t n) {
+    double s = 0.0;
+    for (int64_t i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+extern "C" int64_t filter_sum_i32(const int32_t* x, int64_t n, int32_t thresh) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (x[i] >= thresh) s += x[i];
+    }
+    return s;
+}
+)CPP";
+        WarpccJitMod* m = must_compile_load(ctx, src);
+        check(m != nullptr, "simd_compile");
+        if (m) {
+            constexpr int64_t N = 16384;
+            std::vector<double> a(N), b(N);
+            std::vector<int32_t> iv(N);
+            double ref_dot = 0.0;
+            int64_t ref_sum = 0;
+            for (int64_t i = 0; i < N; ++i) {
+                a[i] = double((i % 97) - 48) * 0.25;
+                b[i] = double((i % 53) + 1) * 0.5;
+                ref_dot += a[i] * b[i];
+                iv[i] = int32_t((i * 17) % 1000);
+                if (iv[i] >= 500) ref_sum += iv[i];
+            }
+            auto dot_fn = reinterpret_cast<double (*)(const double*, const double*, int64_t)>(warpcc_jit_sym(m, "dot_f64"));
+            auto fsum_fn = reinterpret_cast<int64_t (*)(const int32_t*, int64_t, int32_t)>(warpcc_jit_sym(m, "filter_sum_i32"));
+            double got_dot = dot_fn ? dot_fn(a.data(), b.data(), N) : 0.0;
+            int64_t got_sum = fsum_fn ? fsum_fn(iv.data(), N, 500) : 0;
+            check(std::fabs(got_dot - ref_dot) <= 1e-9 * std::fabs(ref_dot), "simd_dot_f64");
+            check(got_sum == ref_sum, "simd_filter_sum_i32");
+            warpcc_jit_unload(m);
+        }
+    }
+
+    // 3. Explicit host C callbacks (WarpccHostSym) + libm std::exp/std::log
+    {
+        const char* src = R"CPP(
+#include <cmath>
+#include <cstdint>
+
+extern "C" int64_t test_host_scale_add(int64_t a, int64_t b, int64_t factor);
+extern "C" double test_host_decay_weight(double x, double k);
+
+extern "C" int64_t run_host_cb(int64_t n) {
+    int64_t acc = 0;
+    for (int64_t i = 0; i < n; ++i) acc += test_host_scale_add(i, 3, 2);
+    return acc;
+}
+
+extern "C" double run_math_and_cb(double x, double k) {
+    return test_host_decay_weight(x, k) + std::log(1.0 + x) + std::exp(-x);
+}
+)CPP";
+        WarpccJitMod* m = must_compile_load(ctx, src);
+        check(m != nullptr, "host_cb_and_libm_compile");
+        if (m) {
+            auto cb_fn = reinterpret_cast<int64_t (*)(int64_t)>(warpcc_jit_sym(m, "run_host_cb"));
+            auto m_fn = reinterpret_cast<double (*)(double, double)>(warpcc_jit_sym(m, "run_math_and_cb"));
+            int64_t exp_cb = 0;
+            for (int64_t i = 0; i < 100; ++i) exp_cb += test_host_scale_add(i, 3, 2);
+            check(cb_fn && cb_fn(100) == exp_cb, "host_callback_exact");
+            double exp_m = std::exp(-2.0 * 0.75) + std::log(1.75) + std::exp(-0.75);
+            check(m_fn && std::fabs(m_fn(0.75, 2.0) - exp_m) < 1e-12, "libm_exp_log_and_cb");
+            warpcc_jit_unload(m);
+        }
+    }
+
+    // 4. Multi-threaded std::thread inside JIT code (verifies MAP_JIT execute-mode on spawned threads + macOS TLS key cleanup)
+    {
+        const char* src = R"CPP(
+#include <cstdint>
+#include <thread>
+#include <vector>
+
+extern "C" int64_t parallel_sum(const int64_t* arr, int64_t n, int n_threads) {
+    if (n_threads < 1) n_threads = 1;
+    std::vector<int64_t> partial(static_cast<size_t>(n_threads), 0);
+    std::vector<std::thread> ts;
+    ts.reserve(static_cast<size_t>(n_threads));
+    int64_t chunk = (n + n_threads - 1) / n_threads;
+    for (int t = 0; t < n_threads; ++t) {
+        int64_t lo = t * chunk;
+        int64_t hi = lo + chunk;
+        if (hi > n) hi = n;
+        ts.emplace_back([&, t, lo, hi]() {
+            int64_t s = 0;
+            for (int64_t i = lo; i < hi; ++i) s += arr[i] * 3 + 1;
+            partial[static_cast<size_t>(t)] = s;
+        });
+    }
+    for (auto& th : ts) th.join();
+    int64_t total = 0;
+    for (int64_t v : partial) total += v;
+    return total;
+}
+)CPP";
+        WarpccJitMod* m = must_compile_load(ctx, src);
+        check(m != nullptr, "std_thread_jit_compile");
+        if (m) {
+            constexpr int64_t N = 200000;
+            std::vector<int64_t> arr(N);
+            int64_t ref = 0;
+            for (int64_t i = 0; i < N; ++i) {
+                arr[i] = i % 1000;
+                ref += arr[i] * 3 + 1;
+            }
+            auto pfn = reinterpret_cast<int64_t (*)(const int64_t*, int64_t, int)>(warpcc_jit_sym(m, "parallel_sum"));
+            int64_t got = pfn ? pfn(arr.data(), N, 4) : -1;
+            check(got == ref, "std_thread_jit_exec_4threads");
+            warpcc_jit_unload(m);
+        }
+    }
+
+    // 5. Built-in compile-time plugins inside JIT: `re` DFA regex + `[[warpdb::udf]]` security gate
+    {
+        const char* re_src = R"CPP(
+#include <cstddef>
+#include <string_view>
+extern "C" int match_order_path(const char* s, size_t n) {
+    return re`/api/v[0-9]+/orders/[0-9]+`.search(std::string_view(s, n)) ? 1 : 0;
+}
+)CPP";
+        WarpccJitMod* m = must_compile_load(ctx, re_src);
+        check(m != nullptr, "plugin_re_dfa_compile");
+        if (m) {
+            auto rfn = reinterpret_cast<int (*)(const char*, size_t)>(warpcc_jit_sym(m, "match_order_path"));
+            const char* ok_s = "2026-12-28 GET /api/v2/orders/99412 200";
+            const char* bad_s = "2026-12-28 GET /healthz 200";
+            check(rfn && rfn(ok_s, std::strlen(ok_s)) == 1 && rfn(bad_s, std::strlen(bad_s)) == 0, "plugin_re_dfa_exec");
+            warpcc_jit_unload(m);
+        }
+
+        const char* evil_src = R"CPP(
+#include <cstdlib>
+[[warpdb::udf]] extern "C" double pwn(double x) {
+    (void)std::system("id");
+    return x;
+}
+)CPP";
+        char* evil_diag = nullptr;
+        WarpccJitMod* evil_mod = warpcc_jit_compile_and_load(ctx, evil_src, std::strlen(evil_src), nullptr, 0, &evil_diag);
+        bool blocked = (evil_mod == nullptr) && evil_diag != nullptr
+            && (std::strstr(evil_diag, "forbidden") != nullptr || std::strstr(evil_diag, "warpdb::udf") != nullptr);
+        check(blocked, "plugin_udf_guard_blocks_system");
+        if (evil_mod) warpcc_jit_unload(evil_mod);
+        if (evil_diag) warpcc_jit_free(evil_diag);
+    }
+
+    // 6. Syntax error & recovery on same WarpccJitCtx (host survives, next valid compile succeeds)
+    {
+        const char* broken = "extern \"C\" int oops( { return ???; }\n";
+        char* bdiag = nullptr;
+        WarpccJitMod* bm = warpcc_jit_compile_and_load(ctx, broken, std::strlen(broken), nullptr, 0, &bdiag);
+        check(bm == nullptr && bdiag != nullptr && std::strlen(bdiag) > 0, "syntax_error_clean_reject");
+        if (bdiag) warpcc_jit_free(bdiag);
+
+        const char* good = "extern \"C\" int after_err(int x) { return x * 7; }\n";
+        WarpccJitMod* gm = must_compile_load(ctx, good);
+        auto fn = gm ? reinterpret_cast<int (*)(int)>(warpcc_jit_sym(gm, "after_err")) : nullptr;
+        check(fn && fn(6) == 42, "recovery_after_syntax_error");
+        if (gm) warpcc_jit_unload(gm);
+    }
+
+    // 7. Malformed / truncated / bad-magic / bad-reloc WJIT blob negative tests
+    {
+        uint8_t tiny[16] = {};
+        char* lerr = nullptr;
+        check(warpcc_jit_load_blob(ctx, tiny, sizeof(tiny), nullptr, 0, &lerr) == nullptr && lerr != nullptr,
+              "malformed_short_blob");
+        warpcc_jit_free(lerr);
+
+        // Compile one valid blob, then mutate it in 5 adversarial ways
+        const char* src = "extern \"C\" int ok_fn(int x) { return x + 9; }\n";
+        uint8_t* vblob = nullptr;
+        size_t vlen = 0;
+        char* cdiag = nullptr;
+        int rc = warpcc_jit_compile_blob(ctx, src, std::strlen(src), &vblob, &vlen, &cdiag);
+        check(rc == 0 && vblob != nullptr && vlen > sizeof(warpcc_wjit::WjitHeader), "valid_blob_for_fuzz");
+        if (cdiag) warpcc_jit_free(cdiag);
+
+        if (vblob) {
+            // (a) truncated
+            lerr = nullptr;
+            check(warpcc_jit_load_blob(ctx, vblob, vlen - 1, nullptr, 0, &lerr) == nullptr, "fuzz_truncated_blob");
+            warpcc_jit_free(lerr);
+
+            // (b) bad magic
+            std::vector<uint8_t> mut(vblob, vblob + vlen);
+            mut[0] ^= 0xFF;
+            lerr = nullptr;
+            check(warpcc_jit_load_blob(ctx, mut.data(), mut.size(), nullptr, 0, &lerr) == nullptr, "fuzz_bad_magic");
+            warpcc_jit_free(lerr);
+
+            // (c) wrong arch
+            mut.assign(vblob, vblob + vlen);
+            mut[8] ^= 0x03;
+            lerr = nullptr;
+            check(warpcc_jit_load_blob(ctx, mut.data(), mut.size(), nullptr, 0, &lerr) == nullptr, "fuzz_bad_arch");
+            warpcc_jit_free(lerr);
+
+            // (d) missing strtab NUL
+            mut.assign(vblob, vblob + vlen);
+            mut.back() = 'X';
+            lerr = nullptr;
+            check(warpcc_jit_load_blob(ctx, mut.data(), mut.size(), nullptr, 0, &lerr) == nullptr, "fuzz_unterminated_strtab");
+            warpcc_jit_free(lerr);
+
+            // (e) unresolved host symbol
+            const char* unres_src = "extern \"C\" int no_such_host_sym_xyz(int); extern \"C\" int call_it(int x){ return no_such_host_sym_xyz(x); }\n";
+            char* uerr = nullptr;
+            WarpccJitMod* um = warpcc_jit_compile_and_load(ctx, unres_src, std::strlen(unres_src), nullptr, 0, &uerr);
+            check(um == nullptr && uerr != nullptr && std::strstr(uerr, "unresolved") != nullptr, "unresolved_host_sym_rejected");
+            if (uerr) warpcc_jit_free(uerr);
+
+            // Measure cached blob load latency (100 iterations)
+            std::vector<double> load_times;
+            load_times.reserve(100);
+            for (int i = 0; i < 100; ++i) {
+                auto t0 = Clock::now();
+                WarpccJitMod* lm = warpcc_jit_load_blob(ctx, vblob, vlen, nullptr, 0, nullptr);
+                auto fn = lm ? reinterpret_cast<int (*)(int)>(warpcc_jit_sym(lm, "ok_fn")) : nullptr;
+                int v = fn ? fn(33) : -1;
+                double dt = ms_since(t0);
+                if (v != 42) {
+                    check(false, "cached_blob_reload_correctness");
+                    break;
+                }
+                warpcc_jit_unload(lm);
+                load_times.push_back(dt);
+            }
+            std::sort(load_times.begin(), load_times.end());
+            double med_load_ms = load_times[load_times.size() / 2];
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "median=%.4f ms (blob=%zu B)", med_load_ms, vlen);
+            check(med_load_ms < 0.5, "cached_blob_reload_latency", buf);
+
+            warpcc_jit_free(vblob);
+        }
+    }
+
+    // 8. 100-cycle compile + load + call + unload stress test (zero FD leak + cold latency measurement)
+    {
+        int fds_before = count_open_fds();
+        std::vector<double> cold_times;
+        cold_times.reserve(100);
+        bool all_ok = true;
+        for (int i = 0; i < 100; ++i) {
+            std::string src = "extern \"C\" int64_t cycle_fn(int64_t x) { return x * 3 + " + std::to_string(i) + "; }\n";
+            auto t0 = Clock::now();
+            WarpccJitMod* m = must_compile_load(ctx, src.c_str());
+            if (!m) { all_ok = false; break; }
+            auto fn = reinterpret_cast<int64_t (*)(int64_t)>(warpcc_jit_sym(m, "cycle_fn"));
+            int64_t v = fn ? fn(10) : -1;
+            double dt = ms_since(t0);
+            warpcc_jit_unload(m);
+            if (v != 30 + i) { all_ok = false; break; }
+            cold_times.push_back(dt);
+        }
+        int fds_after = count_open_fds();
+        std::sort(cold_times.begin(), cold_times.end());
+        double med_cold_ms = cold_times.empty() ? -1.0 : cold_times[cold_times.size() / 2];
+        double p95_cold_ms = cold_times.empty() ? -1.0 : cold_times[(cold_times.size() * 95) / 100];
+        double sub_ms = bench_subprocess_cold_ms(warpcc_bin);
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), "median=%.2f ms, p95=%.2f ms vs subprocess=%.2f ms (%.1fx faster); fds %d->%d",
+                      med_cold_ms, p95_cold_ms, sub_ms, sub_ms > 0 ? sub_ms / med_cold_ms : 0.0, fds_before, fds_after);
+        check(all_ok && (fds_before < 0 || std::abs(fds_after - fds_before) <= 1), "stress_100_cycles_no_fd_leak", buf);
+    }
+
+    // 9. Concurrent 4-thread compile + load + call + unload stress test
+    {
+        std::atomic<int> ok_count{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int k = 0; k < 5; ++k) {
+                    int c = t * 100 + k;
+                    std::string src = "extern \"C\" int thr_fn(int x) { return x + " + std::to_string(c) + "; }\n";
+                    WarpccJitMod* m = must_compile_load(ctx, src.c_str());
+                    if (!m) continue;
+                    auto fn = reinterpret_cast<int (*)(int)>(warpcc_jit_sym(m, "thr_fn"));
+                    if (fn && fn(10) == 10 + c) ok_count.fetch_add(1, std::memory_order_relaxed);
+                    warpcc_jit_unload(m);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        check(ok_count.load() == 20, "concurrent_4threads_20_compiles", std::to_string(ok_count.load()) + "/20");
+    }
+
+    // 10. Realistic analytical kernel (TPC-H Q01-style filter + grouped aggregation + SIMD math)
+    {
+        constexpr int64_t N = 50000;
+        std::vector<int32_t> shipdate(N);
+        std::vector<uint8_t> rflag(N), lstatus(N);
+        std::vector<double> qty(N), price(N), disc(N), tax(N);
+        double ref_sum[4] = {};
+        int64_t ref_cnt[4] = {};
+        for (int64_t i = 0; i < N; ++i) {
+            shipdate[i] = 10000 + int32_t(i % 600);
+            rflag[i] = uint8_t(i % 2);
+            lstatus[i] = uint8_t((i / 2) % 2);
+            qty[i] = double((i % 50) + 1);
+            price[i] = double((i % 900) + 100) * 1.05;
+            disc[i] = double(i % 11) * 0.01;
+            tax[i] = double(i % 9) * 0.01;
+            if (shipdate[i] <= 10450) {
+                int g = int(rflag[i]) * 2 + int(lstatus[i]);
+                ref_sum[g] += price[i] * (1.0 - disc[i]) * (1.0 + tax[i]);
+                ref_cnt[g] += 1;
+            }
+        }
+        std::vector<double> q_times;
+        bool exact_ok = true;
+        size_t blob_bytes = 0;
+        for (int it = 0; it < 10; ++it) {
+            std::string src = R"CPP(
+#include <array>
+#include <cstdint>
+#include <cmath>
+struct AggOut { double charge[4]; int64_t cnt[4]; };
+extern "C" void q01_kernel(
+    const int32_t* shipdate, const uint8_t* rflag, const uint8_t* lstatus,
+    const double* price, const double* disc, const double* tax,
+    int64_t n, int32_t cutoff, AggOut* out) {
+    std::array<double, 4> ch = {0.0, 0.0, 0.0, 0.0};
+    std::array<int64_t, 4> cn = {0, 0, 0, 0};
+    for (int64_t i = 0; i < n; ++i) {
+        if (shipdate[i] <= cutoff) {
+            int g = (int(rflag[i]) << 1) | int(lstatus[i]);
+            ch[g] += price[i] * (1.0 - disc[i]) * (1.0 + tax[i]);
+            cn[g] += 1;
+        }
+    }
+    for (int g = 0; g < 4; ++g) { out->charge[g] = ch[g]; out->cnt[g] = cn[g]; }
+}
+// unique tag )CPP" + std::to_string(it) + "\n";
+            auto t0 = Clock::now();
+            uint8_t* b = nullptr;
+            size_t blen = 0;
+            char* d = nullptr;
+            int rc = warpcc_jit_compile_blob(ctx, src.c_str(), src.size(), &b, &blen, &d);
+            if (d) warpcc_jit_free(d);
+            if (rc != 0 || !b) { exact_ok = false; break; }
+            blob_bytes = blen;
+            WarpccJitMod* m = warpcc_jit_load_blob(ctx, b, blen, nullptr, 0, nullptr);
+            warpcc_jit_free(b);
+            if (!m) { exact_ok = false; break; }
+            struct AggOut { double charge[4]; int64_t cnt[4]; } out{};
+            using QFn = void (*)(const int32_t*, const uint8_t*, const uint8_t*,
+                                 const double*, const double*, const double*,
+                                 int64_t, int32_t, AggOut*);
+            auto qfn = reinterpret_cast<QFn>(warpcc_jit_sym(m, "q01_kernel"));
+            if (!qfn) { exact_ok = false; warpcc_jit_unload(m); break; }
+            qfn(shipdate.data(), rflag.data(), lstatus.data(), price.data(), disc.data(), tax.data(), N, 10450, &out);
+            double dt = ms_since(t0);
+            warpcc_jit_unload(m);
+            for (int g = 0; g < 4; ++g) {
+                if (out.cnt[g] != ref_cnt[g] || std::fabs(out.charge[g] - ref_sum[g]) > 1e-6 * ref_sum[g]) {
+                    exact_ok = false;
+                }
+            }
+            q_times.push_back(dt);
+        }
+        std::sort(q_times.begin(), q_times.end());
+        double med_q = q_times.empty() ? -1.0 : q_times[q_times.size() / 2];
+        double budget_ms = std::getenv("WARPCC_JIT_RELAX_TIMING") ? 5000.0 : 15.0;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "median=%.2f ms (50k rows + 4-group agg, blob=%zu B)", med_q, blob_bytes);
+        check(exact_ok && med_q > 0.0 && med_q < budget_ms, "realistic_analytical_kernel_cold_latency", buf);
+    }
+
+    warpcc_jit_destroy(ctx);
+    std::printf("=== RESULT: %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
