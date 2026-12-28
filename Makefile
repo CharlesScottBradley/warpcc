@@ -76,7 +76,7 @@ bootstrap:
 
 mkembed: bootstrap
 	@mkdir -p build
-	$(BOOTSTRAP) $(TOOL_FLAGS) src/tools/mkembed.cpp -o build/mkembed
+	$(BOOTSTRAP) $(TOOL_FLAGS) $(HOST_DEFS) src/tools/mkembed.cpp -o build/mkembed
 
 macos: mkembed
 	@mkdir -p build/gen/a64-macos
