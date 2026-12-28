@@ -215,6 +215,7 @@ void __ftl_thread_main(struct __ftl_thread* t) {
   __ftl_thread_exit(t->fn(t->arg));
 }
 #if !defined(__ftl_host_os__)
+[[ftl::hooks(rt_shared_tls_get = __ftl_shared_tls_get)]];
 #define __FTL_STLS_CAP 512
 static unsigned long __ftl_stls_tp[__FTL_STLS_CAP];
 static void* __ftl_stls_tcb[__FTL_STLS_CAP];

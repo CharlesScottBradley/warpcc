@@ -166,7 +166,8 @@ Vec<Pair<const char*, String>> dwarf_sections(
 );
 
 inline i32 add_tcb_global(IR::Module& m) {
-    if (target_os_unix && none_of(m.funcs, [](const auto* f) { return f->name == "__ftl_clone"; }))
+    if (target_os_unix && !m.shared && !m.indirect_linux_tls
+        && none_of(m.funcs, [](const auto* f) { return f->name == "__ftl_clone"; }))
         for (auto& g : m.globals) g.tls = false;
     IR::Global tcb;
     tcb.name = "__ftl_tcb";
