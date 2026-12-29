@@ -25,6 +25,10 @@ typedef struct WarpccHostSym {
 #define WARPCC_LANG_CXX23 0
 #define WARPCC_LANG_C23   1
 
+#ifdef __FTLC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpadding"
+#endif
 typedef struct WarpccJitOpts {
     const char*          warpcc_bin;          /* NULL = auto-discover $WARPCC_BIN, ~/.ftlc/bin/warpcc, PATH */
     int                  opt_level;           /* 0 = -O0, 3 = -O3, negative = default (3) */
@@ -42,6 +46,9 @@ typedef struct WarpccJitOpts {
     /* v0.3 language mode (trailing field, zero-init = WARPCC_LANG_CXX23): */
     int                  language;            /* WARPCC_LANG_CXX23 (0) or WARPCC_LANG_C23 (1) */
 } WarpccJitOpts;
+#ifdef __FTLC__
+#pragma GCC diagnostic pop
+#endif
 
 #define WARPCC_JIT_OPTS_INIT { NULL, 3, 1, 1, NULL, 0, NULL, 0, 0, 0, 30000, 4, 0 }
 

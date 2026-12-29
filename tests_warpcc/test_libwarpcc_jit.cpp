@@ -900,13 +900,17 @@ uint32_t c23_vec_range_count(const uint16_t* p, int64_t n, uint16_t lo, uint16_t
                 warpcc_jit_destroy(cctx);
             }
 
-            // Preloaded C++23 base: 0-header compile followed by header-delta (<vector>, <cmath>) on SAME zygote
+            // Preloaded C++23 base: 0-header compile (including core.hpp __atomic_* builtins) followed by header-delta (<vector>, <cmath>) on SAME zygote
             const char* cpp_zero = R"CPP(
-extern "C" long long cpp_zero_hdr(long long x) { return x * 7 + 3; }
+extern "C" long long cpp_zero_hdr(long long x) {
+    long long acc = x * 7;
+    __atomic_fetch_add(&acc, 3LL, __ATOMIC_RELAXED);
+    return __atomic_load_n(&acc, __ATOMIC_RELAXED);
+}
 )CPP";
             WarpccJitMod* zm = must_compile_load(ctx, cpp_zero);
             auto zfn = zm ? reinterpret_cast<long long (*)(long long)>(warpcc_jit_sym(zm, "cpp_zero_hdr")) : nullptr;
-            check(zfn && zfn(6) == 45, "v03_cpp23_preloaded_zero_header");
+            check(zfn && zfn(6) == 45, "v03_cpp23_preloaded_zero_header_atomics");
             if (zm) warpcc_jit_unload(zm);
 
             const char* cpp_delta = R"CPP(

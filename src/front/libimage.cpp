@@ -2236,9 +2236,12 @@ bool preload_library_image_base(const void* data, usize size, bool cxx, Preloade
     out.load.nbody = nbody, out.load.post_at = post_at, out.load.posts = posts;
 
     bool have_runtime = false;
+    Vec<StringView> empty_headers;
     for (const auto& g : out.dir) {
         if (g.cxx != (cxx ? 1 : 0) || g.strict != 0) continue;
-        if (g.kind != 0 && !(g.kind == 2 && base_x87)) continue;
+        bool want = (g.kind == 0) || (g.kind == 2 && base_x87)
+            || (g.kind == 1 && prelude_section_wanted(g.names, empty_headers, false));
+        if (!want) continue;
         have_runtime |= (g.kind == 0);
         if (!load_image_seg_entry(g.kind, g.body, g.names, cxx, false, true, nsym, pool,
                                   out.body_at[g.body], out.body_end[g.body], out.lx, out.load)) {
@@ -2270,8 +2273,10 @@ bool use_preloaded_library_image(
         load = std::move(base.load);
         base.ready = false;
         if (headers.empty() && !all_sections) return true;
+        Vec<StringView> empty_headers;
         for (const auto& g : base.dir) {
             if (g.kind != 1 || g.cxx != (cxx ? 1 : 0) || g.strict != (strict ? 1 : 0)) continue;
+            if (prelude_section_wanted(g.names, empty_headers, false)) continue;
             if (!prelude_section_wanted(g.names, headers, cxx && all_sections)) continue;
             if (!load_image_seg_entry(g.kind, g.body, g.names, cxx, strict, true, base.nsym, base.pool,
                                       base.body_at[g.body], base.body_end[g.body], lx, load)) {
