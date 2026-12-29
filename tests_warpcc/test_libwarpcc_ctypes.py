@@ -27,6 +27,7 @@ class WarpccJitOpts(ctypes.Structure):
         ("allow_host_includes", ctypes.c_int),
         ("compile_timeout_ms", ctypes.c_int),
         ("max_workers", ctypes.c_int),
+        ("language", ctypes.c_int),
     ]
 
 
@@ -37,6 +38,9 @@ def main() -> int:
     warpcc_bin = sys.argv[2].encode() if len(sys.argv) > 2 else b"./build/warpcc"
 
     lib = ctypes.CDLL(lib_path)
+    lib.warpcc_jit_abi_version.argtypes = []
+    lib.warpcc_jit_abi_version.restype = ctypes.c_uint32
+    assert lib.warpcc_jit_abi_version() == 1, f"unexpected abi version: {lib.warpcc_jit_abi_version()}"
     lib.warpcc_jit_create.argtypes = [ctypes.POINTER(WarpccJitOpts), ctypes.POINTER(ctypes.c_char_p)]
     lib.warpcc_jit_create.restype = ctypes.c_void_p
     lib.warpcc_jit_destroy.argtypes = [ctypes.c_void_p]

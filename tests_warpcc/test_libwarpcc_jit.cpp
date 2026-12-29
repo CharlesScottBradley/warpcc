@@ -944,6 +944,117 @@ extern "C" long long run_musttail(long long n) {
             check(tfn && tfn(200000) == 20000100000LL, "v03_musttail_200k_recursion");
             if (tm) warpcc_jit_unload(tm);
         }
+
+        // (j) v0.3.1: ABI version handshake + x86_64 WJIT_RELOC_X64_REL32 negative-tail relocation
+        {
+            check(warpcc_jit_abi_version() == WARPCC_JIT_ABI_VERSION, "v031_abi_version");
+
+            // Exercises global store/cmp with immediate against .data+0 and .rodata+0 constants
+            // (triggers RIP-relative disp32 with negative tail addend -1/-4 on x86_64).
+            const char* cpp_rel32_tail = R"CPP(
+static int g_first_rw = 7;
+static const double k_first_ro = 3.5;
+extern "C" double rel32_tail_probe(double x) {
+    if (g_first_rw == 7) g_first_rw = 42;
+    return (x == k_first_ro) ? static_cast<double>(g_first_rw) : (x + k_first_ro);
+}
+)CPP";
+            WarpccJitMod* rm = must_compile_load(ctx, cpp_rel32_tail);
+            auto rfn = rm ? reinterpret_cast<double (*)(double)>(warpcc_jit_sym(rm, "rel32_tail_probe")) : nullptr;
+            check(rfn && std::fabs(rfn(3.5) - 42.0) < 1e-9 && std::fabs(rfn(1.5) - 5.0) < 1e-9,
+                  "v031_rel32_negative_tail_exec");
+            if (rm) warpcc_jit_unload(rm);
+
+#if defined(__x86_64__)
+            // Synthetic WJIT0002 blob with WJIT_RELOC_X64_REL32 targeting .rodata+0 with tail=-4 (addend=-4)
+            // Code: cmp dword ptr [rip + disp32], 0x12345678 ; sete al ; movzx eax, al ; ret
+            // Bytes: 81 3D <disp32> 78 56 34 12  0F 94 C0  0F B6 C0  C3  (17 bytes, reloc at offset 2, tail = 4)
+            {
+                const uint8_t code_bytes[] = {
+                    0x81, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12,
+                    0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3
+                };
+                const uint32_t ro_val = 0x12345678u;
+                const char sym_name[] = "probe_fn";
+                warpcc_wjit::WjitHeader hdr{};
+                std::memcpy(hdr.magic, warpcc_wjit::kMagic, 8);
+                hdr.version = warpcc_wjit::kVersion;
+                hdr.arch = warpcc_wjit::WJIT_ARCH_X64;
+                hdr.flags = 0;
+                hdr.code_size = sizeof(code_bytes);
+                hdr.rodata_size = sizeof(ro_val);
+                hdr.data_size = 0;
+                hdr.bss_size = 0;
+                hdr.rodata_align = 4;
+                hdr.data_align = 8;
+                hdr.bss_align = 8;
+                hdr.n_imports = 0;
+                hdr.n_exports = 1;
+                hdr.n_code_relocs = 1;
+                hdr.n_data_relocs = 0;
+                hdr.strtab_size = sizeof(sym_name);
+                hdr.init_offset = UINT32_MAX;
+                hdr.fini_offset = UINT32_MAX;
+                hdr.mod_id_offset = UINT32_MAX;
+                hdr.tcb_offset = UINT32_MAX;
+
+                warpcc_wjit::WjitExport exp{};
+                exp.name_off = 0;
+                exp.seg = warpcc_wjit::WJIT_SEG_CODE;
+                exp.offset = 0;
+                exp.kind = warpcc_wjit::WJIT_EXP_FUNC;
+
+                warpcc_wjit::WjitCodeReloc rel{};
+                rel.at = 2;
+                rel.kind = warpcc_wjit::WJIT_RELOC_X64_REL32;
+                rel.target_seg = warpcc_wjit::WJIT_SEG_RODATA;
+                rel.target_idx_or_off = 0;
+                rel.addend = -4;
+
+                auto build_blob = [&](const warpcc_wjit::WjitCodeReloc& r) {
+                    std::vector<uint8_t> b;
+                    auto put = [&](const void* p, size_t n) {
+                        const auto* u = static_cast<const uint8_t*>(p);
+                        b.insert(b.end(), u, u + n);
+                    };
+                    put(&hdr, sizeof(hdr));
+                    put(code_bytes, sizeof(code_bytes));
+                    put(&ro_val, sizeof(ro_val));
+                    put(&exp, sizeof(exp));
+                    put(&r, sizeof(r));
+                    put(sym_name, sizeof(sym_name));
+                    return b;
+                };
+
+                std::vector<uint8_t> good = build_blob(rel);
+                char* serr = nullptr;
+                WarpccJitMod* sm = warpcc_jit_load_blob(nullptr, good.data(), good.size(), nullptr, 0, &serr);
+                auto sfn = sm ? reinterpret_cast<int (*)(void)>(warpcc_jit_sym(sm, "probe_fn")) : nullptr;
+                check(sm != nullptr && sfn && sfn() == 1, "v031_x64_rel32_rodata0_neg4_load_and_exec", serr ? serr : "");
+                if (serr) warpcc_jit_free(serr);
+                if (sm) warpcc_jit_unload(sm);
+
+                // Reject addend = -9 (below minimum x86_64 immediate tail)
+                warpcc_wjit::WjitCodeReloc bad_tail = rel;
+                bad_tail.addend = -9;
+                std::vector<uint8_t> b1 = build_blob(bad_tail);
+                char* berr1 = nullptr;
+                check(warpcc_jit_load_blob(nullptr, b1.data(), b1.size(), nullptr, 0, &berr1) == nullptr,
+                      "v031_x64_rel32_reject_neg9");
+                if (berr1) warpcc_jit_free(berr1);
+
+                // Reject trailing immediate extending past code_size
+                warpcc_wjit::WjitCodeReloc bad_oob = rel;
+                bad_oob.at = sizeof(code_bytes) - 4;
+                bad_oob.addend = -4;
+                std::vector<uint8_t> b2 = build_blob(bad_oob);
+                char* berr2 = nullptr;
+                check(warpcc_jit_load_blob(nullptr, b2.data(), b2.size(), nullptr, 0, &berr2) == nullptr,
+                      "v031_x64_rel32_reject_tail_past_code");
+                if (berr2) warpcc_jit_free(berr2);
+            }
+#endif
+        }
     }
 
     warpcc_jit_destroy(ctx);

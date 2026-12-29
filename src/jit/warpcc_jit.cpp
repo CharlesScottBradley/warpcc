@@ -797,8 +797,23 @@ bool validate_wjit_blob(const uint8_t* blob, size_t blob_len, ValidatedWjit& v, 
                 err = "invalid WJIT blob: code reloc target segment invalid";
                 return false;
             }
+            if (r.target_idx_or_off > lim) {
+                err = "invalid WJIT blob: code reloc target offset out of segment bounds";
+                return false;
+            }
             __int128 eff = static_cast<__int128>(r.target_idx_or_off) + static_cast<__int128>(r.addend);
-            if (eff < 0 || eff > static_cast<__int128>(lim)) {
+            if (r.kind == WJIT_RELOC_X64_REL32) {
+                // x86_64 RIP-relative instructions with trailing immediates (1/2/4/8 bytes) fold -tail into
+                // r.addend, so targeting offset 0 in .rodata/.data legitimately yields eff in [-8, lim].
+                if (eff < -8 || eff > static_cast<__int128>(lim)) {
+                    err = "invalid WJIT blob: code reloc target+addend out of segment bounds";
+                    return false;
+                }
+                if (eff < 0 && uint64_t(r.at) + 4 + static_cast<uint64_t>(-eff) > v.hdr.code_size) {
+                    err = "invalid WJIT blob: x64 rel32 trailing immediate out of code bounds";
+                    return false;
+                }
+            } else if (eff < 0 || eff > static_cast<__int128>(lim)) {
                 err = "invalid WJIT blob: code reloc target+addend out of segment bounds";
                 return false;
             }
@@ -863,6 +878,10 @@ struct WarpccJitMod {
 };
 
 extern "C" {
+
+uint32_t warpcc_jit_abi_version(void) {
+    return WARPCC_JIT_ABI_VERSION;
+}
 
 void warpcc_jit_opts_init(WarpccJitOpts* opts) {
     if (!opts) return;
@@ -1303,19 +1322,31 @@ WarpccJitMod* warpcc_jit_load_blob(
                 WjitCodeReloc r{};
                 std::memcpy(&r, blob + v.off_crelocs + size_t(i) * sizeof(WjitCodeReloc), sizeof(r));
                 uint64_t pc = reinterpret_cast<uintptr_t>(rx) + r.at;
-                uint64_t target = 0;
+                __int128 target_addr = 0;
                 if (r.target_seg == WJIT_SEG_IMPORT) {
-                    target = reinterpret_cast<uintptr_t>(rx) + veneers_off + uint64_t(r.target_idx_or_off) * kVeneerBytes;
-                } else {
-                    __int128 eff = static_cast<__int128>(r.target_idx_or_off) + static_cast<__int128>(r.addend);
-                    if (!seg_addr(r.target_seg, static_cast<uint64_t>(eff), target)) {
+                    target_addr = static_cast<__int128>(reinterpret_cast<uintptr_t>(rx) + veneers_off
+                                                        + uint64_t(r.target_idx_or_off) * kVeneerBytes);
+                } else if (r.kind == WJIT_RELOC_X64_REL32) {
+                    uint64_t sym_addr = 0;
+                    if (!seg_addr(r.target_seg, r.target_idx_or_off, sym_addr)) {
                         cleanup_slabs();
                         set_out_str(err_out, "invalid WJIT blob: code reloc target out of bounds");
                         return nullptr;
                     }
+                    target_addr = static_cast<__int128>(sym_addr) + static_cast<__int128>(r.addend);
+                } else {
+                    __int128 eff = static_cast<__int128>(r.target_idx_or_off) + static_cast<__int128>(r.addend);
+                    uint64_t target_u64 = 0;
+                    if (eff < 0 || !seg_addr(r.target_seg, static_cast<uint64_t>(eff), target_u64)) {
+                        cleanup_slabs();
+                        set_out_str(err_out, "invalid WJIT blob: code reloc target out of bounds");
+                        return nullptr;
+                    }
+                    target_addr = static_cast<__int128>(target_u64);
                 }
 
 #if defined(__aarch64__)
+                uint64_t target = static_cast<uint64_t>(target_addr);
                 switch (r.kind) {
                     case WJIT_RELOC_A64_CALL26: {
                         __int128 diff = static_cast<__int128>(target) - static_cast<__int128>(pc);
@@ -1370,7 +1401,7 @@ WarpccJitMod* warpcc_jit_load_blob(
                 switch (r.kind) {
                     case WJIT_RELOC_X64_CALL_REL32:
                     case WJIT_RELOC_X64_REL32: {
-                        __int128 rel = static_cast<__int128>(target) - static_cast<__int128>(pc + 4);
+                        __int128 rel = target_addr - static_cast<__int128>(pc + 4);
                         if (rel < INT32_MIN || rel > INT32_MAX) {
                             cleanup_slabs();
                             set_out_str(err_out, "WJIT x64 Rel32 target out of 32-bit signed range");
@@ -1381,7 +1412,7 @@ WarpccJitMod* warpcc_jit_load_blob(
                         break;
                     }
                     case WJIT_RELOC_X64_IMAGE_OFF32: {
-                        __int128 rel = static_cast<__int128>(target) - static_cast<__int128>(reinterpret_cast<uintptr_t>(rx));
+                        __int128 rel = target_addr - static_cast<__int128>(reinterpret_cast<uintptr_t>(rx));
                         if (rel < INT32_MIN || rel > INT32_MAX) {
                             cleanup_slabs();
                             set_out_str(err_out, "WJIT x64 ImageOff32 target out of 32-bit range");

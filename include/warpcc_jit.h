@@ -52,6 +52,11 @@ typedef struct WarpccJitOpts {
 
 #define WARPCC_JIT_OPTS_INIT { NULL, 3, 1, 1, NULL, 0, NULL, 0, 0, 0, 30000, 4, 0 }
 
+#define WARPCC_JIT_ABI_VERSION 1u
+
+/* Return the runtime libwarpcc C ABI version (WARPCC_JIT_ABI_VERSION). */
+uint32_t warpcc_jit_abi_version(void);
+
 /* Populate opts with recommended v0.2 defaults (opt_level=3, plugins=1, closed-world dlsym=0, timeout=30s). */
 void warpcc_jit_opts_init(WarpccJitOpts* opts);
 

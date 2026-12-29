@@ -54,7 +54,9 @@ make test-macos   # compiles and runs the 56-check C++23 suite on Apple Silicon 
 make test-linux   # compiles and runs the 50-check C++23 suite on ARM64/x64 Linux
 ```
 
-## Verification Summary (`v0.3.0`: `FTLC 0.5.5` Base + `libwarpcc` v0.3)
+## Verification Summary (`v0.3.1`: `FTLC 0.5.5` Base + `libwarpcc` v0.3.1)
+
+- **x86_64 `WJIT_RELOC_X64_REL32` Fix (`v0.3.1`):** Phase 1 validation and Phase 4 relocation patching in `src/jit/warpcc_jit.cpp` accept negative trailing-immediate RIP-relative addends targeting `.rodata+0` / `.data+0` with full bounds checking and `__int128` displacement arithmetic, plus additive `warpcc_jit_abi_version()` (`1`).
 
 - **Apple Silicon macOS (18 cores):** `stage2 == stage3` byte-for-byte self-host verified, `56/56` compiler/runtime tests (including `45/45` UDF attack rejections and `32/32` Wave 4B dynlink/OpenMP/`wsql` regressions), `54/54` `libwarpcc` JIT tests (zero-header C23 `-O3` `1.16 ms` median / `-O0` `0.96 ms`, C++23 `-O3` `1.31 ms`, 100-cycle full compile/load/call `1.41 ms` median, `4.3 us` cached reload, 200k `[[clang::musttail]]` tail recursion, portable GNU vector NEON, standby recovery), and Python `ctypes` C-ABI check.
 - **ARM64 Linux (20 cores):** `stage2 == stage3` byte-for-byte self-host verified, `50/50` compiler/runtime tests, `54/54` `libwarpcc` JIT tests (zero-header C23 `-O3` `2.33 ms` median / `-O0` `2.06 ms`, C++23 `-O3` `2.67 ms`), and Python `ctypes` C-ABI check.

@@ -2,6 +2,15 @@
 
 All notable `warpcc` and `libwarpcc` changes beyond upstream `rysana-os/ftlc` are documented here.
 
+## [0.3.1] - 2026-12-29
+
+### Fixed
+- `libwarpcc` x86_64 `WJIT_RELOC_X64_REL32` loader validation and patching (`src/jit/warpcc_jit.cpp`): allow negative trailing-immediate addends (`eff` in `[-8, lim]` with verified `r.at + 4 + (-eff) <= code_size`) when RIP-relative instructions with trailing immediates reference offset `0` of `.rodata`/`.data`, and compute the Phase 4 PC-relative displacement in `__int128` directly from the segment symbol address without unsigned wraparound.
+
+### Added
+- Additive C ABI version query `uint32_t warpcc_jit_abi_version(void)` (`WARPCC_JIT_ABI_VERSION = 1`) in `include/warpcc_jit.h` and `src/jit/warpcc_jit.cpp`, preserving binary layout compatibility with `WarpccJitOpts`.
+- Unit and synthetic-blob regression tests for `warpcc_jit_abi_version()` and `WJIT_RELOC_X64_REL32` negative-tail relocations in `tests_warpcc/test_libwarpcc_jit.cpp` and `tests_warpcc/test_libwarpcc_ctypes.py`.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
