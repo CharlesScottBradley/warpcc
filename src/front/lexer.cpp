@@ -161,7 +161,8 @@ static void finish_tokens(
     auto put = [&](const Token& x) {
         if (check_bad && !bad && (x.kind == Tok::CharLit || x.kind == Tok::StrLit) && (x.suffix & SufUnterminated))
             bad_tok = x, bad = &bad_tok;
-        if (x.kind == Tok::KwTemplate && lex_options.cxx) {
+        if (x.kind == Tok::KwTemplate && lex_options.cxx
+            && !(lex_options.unit_langs && r + 1 < toks.size() && toks[r + 1].kind != Tok::Ident)) {
             Token* l = last();
             if (l && (l->kind == Tok::ColonColon || l->kind == Tok::Dot || l->kind == Tok::Arrow)) {
                 l->suffix |= SufTemplateNext;
@@ -205,7 +206,7 @@ static void finish_tokens(
                 } else {
                     out.strings[merged_str] += out.strings[x.str];
                 }
-                l->suffix |= x.suffix & (SufWide | SufChar16 | SufChar32 | SufStr8);
+                l->suffix |= x.suffix & (SufWide | SufChar16 | SufChar32 | u8(SufStr8) | u8(SufUnevalEscape));
                 return;
             }
         }
@@ -590,7 +591,13 @@ static bool lex_chunked(
                 return;
             }
             lock.unlock();
-            for (int k = 0; k < 40; ++k) __builtin_ia32_pause();
+            for (int k = 0; k < 40; ++k) {
+#if defined(__aarch64__) && !defined(__FTLC__)
+                __asm__ __volatile__("yield" ::: "memory");
+#else
+                __builtin_ia32_pause();
+#endif
+            }
             lock.lock();
         }
     };

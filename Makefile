@@ -1,8 +1,8 @@
 # MIT License, see LICENSE
 # Copyright (c) 2026 Charles Scott Bradley
-# Unified C++23 build & verification Makefile for warpcc (MIT fork of rysana-os/ftlc 0.5.0).
+# Unified C++23 build & verification Makefile for warpcc (MIT fork of rysana-os/ftlc 0.5.5).
 
-FTLC_BASE_TAG ?= 0.5.0
+FTLC_BASE_TAG ?= 0.5.5
 HOST_OS       := $(shell uname -s)
 HOST_ARCH     := $(shell uname -m)
 

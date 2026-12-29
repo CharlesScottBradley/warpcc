@@ -35,6 +35,7 @@ __FTL_MATH1(log1p) __FTL_MATH1(cbrt) __FTL_MATH1D(floor) __FTL_MATH1D(ceil) __FT
 __FTL_MATH1D(rint) __FTL_MATH1D(nearbyint) __FTL_MATH1(erf) __FTL_MATH1(erfc) __FTL_MATH1(tgamma) __FTL_MATH1(lgamma)
 __FTL_MATH1D(logb)
 inline float sqrt(float x) { return sqrtf(x); }
+inline long double sqrt(long double x) { return sqrtl(x); }
 inline float fabs(float x) { return fabsf(x); }
 inline double fabs(double x) { return fabs(x); }
 inline double abs(double x) { return fabs(x); }
@@ -806,6 +807,10 @@ template <class T> class complex {
   constexpr complex& operator-=(const T& x) { __re -= x; return *this; }
   constexpr complex& operator*=(const T& x) { __re *= x; __im *= x; return *this; }
   constexpr complex& operator/=(const T& x) { __re /= x; __im /= x; return *this; }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator+=(const complex<X>& z) { __re += (T)z.real(), __im += (T)z.imag(); return *this; }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator-=(const complex<X>& z) { __re -= (T)z.real(), __im -= (T)z.imag(); return *this; }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator*=(const complex<X>& z) { return *this *= complex((T)z.real(), (T)z.imag()); }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator/=(const complex<X>& z) { return *this /= complex((T)z.real(), (T)z.imag()); }
   constexpr complex& operator+=(const complex& z) { __re += z.__re; __im += z.__im; return *this; }
   constexpr complex& operator-=(const complex& z) { __re -= z.__re; __im -= z.__im; return *this; }
   constexpr complex& operator*=(const complex& z) {
