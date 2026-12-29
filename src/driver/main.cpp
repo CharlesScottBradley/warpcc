@@ -1241,19 +1241,23 @@ Options parse_args(int argc, char** argv) {
             unknown_warnings.push_back("unknown warning option '" + a + "'"
                                     + (s.empty() ? String() : "; did you mean '-W" + s + "'?"));
         } else if (a.starts_with("-W")) continue;
-        else if (isa.apply(a)) continue;
-        else if (Ftl::target_is_x64 && a.starts_with("-march="))
-            option_error("'%s': unknown CPU (for example haswell, x86-64-v3, znver4, native)", a.c_str());
         else if (Ftl::arch_info.arch == Ftl::Arch::A64
                  && (a == "-mdotprod" || a == "-mno-dotprod" || a.starts_with("-march=") || a.starts_with("-mcpu=")
                      || a.ends_with("outline-atomics"))) {
             bool arch = a.starts_with("-march=");
+            bool native_lse = true;
+#if defined(__linux__) && defined(__aarch64__)
+            native_lse = (::getauxval(AT_HWCAP) & (1UL << 8)) != 0;
+#endif
             bool lse = a.contains("+lse") || a.starts_with("-march=armv9")
                 || (a.starts_with("-march=armv8.") && a.size() > 13 && a[13] != '0')
-                || a == "-march=native" || a == "-mcpu=native";
+                || ((a == "-march=native" || a == "-mcpu=native") && native_lse);
             if (arch || a.contains("+nolse")) Ftl::a64_lse = Ftl::target_os_macos;
             Ftl::a64_lse |= lse && !a.contains("+nolse");
         }
+        else if (isa.apply(a)) continue;
+        else if (Ftl::target_is_x64 && a.starts_with("-march="))
+            option_error("'%s': unknown CPU (for example haswell, x86-64-v3, znver4, native)", a.c_str());
         else if (a.starts_with("-mprefer-vector-width="))
             o.zmm = a == "-mprefer-vector-width=512";
         else if (a.starts_with("-std=") && std_version(a.substr(5)) < 0)
