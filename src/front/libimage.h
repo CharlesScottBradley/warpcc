@@ -58,6 +58,34 @@ bool load_library_image(
     const void* data, usize size, bool cxx, bool strict, const Vec<StringView>& headers, bool all_sections,
     LexResult& lx, LibraryLoad& load, bool trusted = false
 );
+struct PreloadedLibraryImage {
+    const void* data = nullptr;
+    usize size = 0;
+    bool cxx = false;
+    bool strict = false;
+    bool x87 = false;
+    bool ready = false;
+    u32 nsym = 0;
+    u32 nbody = 0;
+    StringView pool;
+    const u8* post_at = nullptr;
+    const u8* posts = nullptr;
+    Vec<const u8*> body_at;
+    Vec<const u8*> body_end;
+    struct DirEntry {
+        u8 kind = 0, cxx = 0, strict = 0;
+        u32 body = 0;
+        StringView names;
+    };
+    Vec<DirEntry> dir;
+    LexResult lx;
+    LibraryLoad load;
+};
+bool preload_library_image_base(const void* data, usize size, bool cxx, PreloadedLibraryImage& out);
+bool use_preloaded_library_image(
+    PreloadedLibraryImage& base, bool cxx, bool strict, const Vec<StringView>& headers, bool all_sections,
+    LexResult& lx, LibraryLoad& load
+);
 bool library_image_may_name(const void* data, usize size, StringView name);
 bool library_image_current(const void* data, usize size);
 void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx);

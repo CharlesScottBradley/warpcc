@@ -2007,6 +2007,70 @@ bool library_image_may_name(const void* data, usize size, StringView name) {
     return true;
 }
 
+static bool load_image_seg_entry(
+    u8 kind, u32 body, StringView names, bool cxx, bool strict, bool trusted,
+    u32 nsym, StringView pool, const u8* body_lo, const u8* body_hi,
+    LexResult& lx, LibraryLoad& load
+) {
+    Reader s{body_lo, body_hi};
+    s.trusted = trusted;
+    LibraryLoad::Seg ls;
+    ls.kind = kind;
+    ls.body = body;
+    ls.c_shared = names.starts_with("-c");
+    ls.str_base = u32(lx.strings.size());
+    ls.lazy_base = lx.lazy_count;
+    s.read_u32();
+    u32 flen = s.read_u32();
+    if (!s.need(flen)) flen = 0;
+    ls.filter = s.p;
+    ls.filter_end = s.p + flen;
+    s.p += flen;
+    u32 ns = s.read_u32();
+    for (u32 i = 0; i < ns && s.ok; ++i) lx.strings.emplace_back(s.str());
+    u32 nl = s.read_u32();
+    ls.nstr = ns, ls.nlazy = nl;
+    u32 str_base = ls.str_base, lazy_base = ls.lazy_base;
+    LexResult::LazyImage li;
+    li.first = lazy_base;
+    li.n = nl;
+    li.recs = s.p;
+    s.p += s.need(usize(nl) * 36) ? usize(nl) * 36 : 0;
+    li.strs = s.str();
+    li.src = kind != 1 ? runtime_source : prelude_source;
+    li.src_size = kind != 1 ? runtime_source_size : nl ? prelude_source_size : 0;
+    li.pool = pool, li.trusted = trusted;
+    lx.lazy_images.push_back(li);
+    lx.lazy_count += nl;
+    lx.lazy_bytes += s.read_u64();
+    bool has_table = s.read_u8() != 0;
+    auto table = has_table ? read_macro_table(s, s.read_u32(), nsym, str_base, lazy_base, ns, nl) : nullptr;
+    if (kind == 0) {
+        u32 from = s.read_u32(), to = s.read_u32();
+        u8 ldbl = s.read_u8();
+        auto pre = read_macro_table(s, s.read_u32(), nsym, str_base, lazy_base, ns, nl, true);
+        if (from > to || to > ns) s.ok = false;
+        pre->str_from = str_base + from, pre->str_to = str_base + to, pre->ldbl = ldbl;
+        pre->predefined = u8(1 + (cxx ? 1 : 0) + (strict ? 2 : 0));
+        lx.predefined_macros = std::move(pre);
+    }
+    if (has_table) {
+        if (kind == 0) {
+            lx.lazy_macros = table;
+        } else if (kind == 2 && lx.lazy_macros) {
+            auto rt_table = std::static_pointer_cast<MacroTable>(lx.lazy_macros);
+            for (auto& [sym, m] : table->all())
+                if (!rt_table->contains(sym)) rt_table->map.try_emplace(sym, std::move(m));
+        } else {
+            lx.lazy_tables.push_back(table);
+            lx.lazy_images.back().table = u32(lx.lazy_tables.size());
+        }
+    }
+    if (!s.ok || s.p != s.end) return false;
+    load.segs.push_back(ls);
+    return true;
+}
+
 bool load_library_image(
     const void* data, usize size, bool cxx, bool strict, const Vec<StringView>& headers, bool all_sections,
     LexResult& lx, LibraryLoad& load, bool trusted
@@ -2096,71 +2160,151 @@ bool load_library_image(
     }
     lx.strings.reserve(nstrings + 64);
     for (const Seg& g : segs) {
-        Reader s{body_at[g.body], body_end[g.body]};
-        s.trusted = trusted;
-        LibraryLoad::Seg ls;
-        ls.kind = g.kind;
-        ls.body = g.body;
-        ls.c_shared = g.names.starts_with("-c");
-        ls.str_base = u32(lx.strings.size());
-        ls.lazy_base = lx.lazy_count;
-        s.read_u32();
-        u32 flen = s.read_u32();
-        if (!s.need(flen)) flen = 0;
-        ls.filter = s.p;
-        ls.filter_end = s.p + flen;
-        s.p += flen;
-        u32 ns = s.read_u32();
-        for (u32 i = 0; i < ns && s.ok; ++i) lx.strings.emplace_back(s.str());
-        u32 nl = s.read_u32();
-        ls.nstr = ns, ls.nlazy = nl;
-        u32 str_base = ls.str_base, lazy_base = ls.lazy_base;
-        LexResult::LazyImage li;
-        li.first = lazy_base;
-        li.n = nl;
-        li.recs = s.p;
-        s.p += s.need(usize(nl) * 36) ? usize(nl) * 36 : 0;
-        li.strs = s.str();
-        li.src = g.kind != 1 ? runtime_source : prelude_source;
-        li.src_size = g.kind != 1 ? runtime_source_size : nl ? prelude_source_size : 0;
-        li.pool = pool, li.trusted = trusted;
-        lx.lazy_images.push_back(li);
-        lx.lazy_count += nl;
-        lx.lazy_bytes += s.read_u64();
-        bool has_table = s.read_u8() != 0;
-        auto table = has_table ? read_macro_table(s, s.read_u32(), nsym, str_base, lazy_base, ns, nl) : nullptr;
-        if (g.kind == 0) {
-            u32 from = s.read_u32(), to = s.read_u32();
-            u8 ldbl = s.read_u8();
-            auto pre = read_macro_table(s, s.read_u32(), nsym, str_base, lazy_base, ns, nl, true);
-            if (from > to || to > ns) s.ok = false;
-            pre->str_from = str_base + from, pre->str_to = str_base + to, pre->ldbl = ldbl;
-            pre->predefined = u8(1 + (cxx ? 1 : 0) + (strict ? 2 : 0));
-            lx.predefined_macros = std::move(pre);
-        }
-        if (has_table) {
-            if (g.kind == 0) {
-                lx.lazy_macros = table;
-            } else if (g.kind == 2 && lx.lazy_macros) {
-                auto rt_table = std::static_pointer_cast<MacroTable>(lx.lazy_macros);
-                for (auto& [sym, m] : table->all())
-                    if (!rt_table->contains(sym)) rt_table->map.try_emplace(sym, std::move(m));
-            } else {
-                lx.lazy_tables.push_back(table);
-                lx.lazy_images.back().table = u32(lx.lazy_tables.size());
-            }
-        }
-        if (!s.ok || s.p != s.end) {
+        if (!load_image_seg_entry(g.kind, g.body, g.names, cxx, strict, trusted, nsym, pool,
+                                  body_at[g.body], body_end[g.body], lx, load)) {
             lx = LexResult();
             return false;
         }
-        load.segs.push_back(ls);
     }
     load.strings_seen = lx.strings.size();
     auto chars = [](const u8* p) { return reinterpret_cast<const char*>(p); };
     interner().set_base(blob, chars(starts), chars(slots), nsym, nslots);
     set_first_non_keyword_sym(first_ident);
     support_at = sup_at, support_end = r.end, support_nsym = nsym;
+    return true;
+}
+
+bool preload_library_image_base(const void* data, usize size, bool cxx, PreloadedLibraryImage& out) {
+    out = PreloadedLibraryImage();
+    if (!data || size < 16 || std::memcmp(data, magic, 8) != 0) return false;
+    if (interner().size() != 0) return false;
+    Reader r{static_cast<const u8*>(data) + 8, static_cast<const u8*>(data) + size};
+    if (r.read_u64() != source_hash()) return false;
+    u32 first_ident = r.read_u32();
+    u32 nsym = r.read_u32();
+    StringView blob = r.str();
+    if (!r.need((usize(nsym) + 1) * 4)) return false;
+    const u8* starts = r.p;
+    r.p = starts + (usize(nsym) + 1) * 4;
+    u32 nslots = r.read_u32();
+    if (!r.need(usize(nslots) * 8) || nslots == 0 || (nslots & (nslots - 1)) || nsym * 2 > nslots)
+        return false;
+    const u8* slots = r.p;
+    r.p += usize(nslots) * 8;
+    StringView pool = r.str();
+    u32 nbody = r.read_u32();
+    if (!r.need(usize(nbody) * 4)) return false;
+    out.body_at.resize(nbody);
+    out.body_end.resize(nbody);
+    const u8* lens = r.p;
+    r.p += usize(nbody) * 4;
+    for (u32 i = 0; i < nbody && r.ok; ++i) {
+        u32 n = u32_at(lens + 4 * usize(i));
+        if (!r.need(n)) break;
+        out.body_at[i] = r.p;
+        out.body_end[i] = r.p + n;
+        r.p += n;
+    }
+    u32 ndir = r.read_u32();
+    out.dir.reserve(ndir);
+    for (u32 i = 0; i < ndir && r.ok; ++i) {
+        PreloadedLibraryImage::DirEntry g;
+        g.kind = r.read_u8();
+        g.cxx = r.read_u8();
+        g.strict = r.read_u8();
+        g.names = r.str();
+        g.body = r.read_u32();
+        if (g.body >= nbody) return false;
+        out.dir.push_back(g);
+    }
+    u32 npost = r.read_u32();
+    if (!r.need((usize(nsym) + 1 + npost) * 4)) return false;
+    const u8* post_at = r.p;
+    const u8* posts = post_at + (usize(nsym) + 1) * 4;
+    r.p = posts + usize(npost) * 4;
+    const u8* sup_at = r.p;
+    r.p = r.end;
+    if (!r.ok) return false;
+
+    const bool base_x87 = Ftl::target_long_double == Ftl::LongDouble::X87;
+    out.data = data, out.size = size;
+    out.cxx = cxx, out.strict = false, out.x87 = base_x87;
+    out.nsym = nsym, out.nbody = nbody, out.pool = pool;
+    out.post_at = post_at, out.posts = posts;
+    out.load = LibraryLoad();
+    out.load.nsym = nsym, out.load.trusted = true;
+    out.load.nbody = nbody, out.load.post_at = post_at, out.load.posts = posts;
+
+    bool have_runtime = false;
+    for (const auto& g : out.dir) {
+        if (g.cxx != (cxx ? 1 : 0) || g.strict != 0) continue;
+        if (g.kind != 0 && !(g.kind == 2 && base_x87)) continue;
+        have_runtime |= (g.kind == 0);
+        if (!load_image_seg_entry(g.kind, g.body, g.names, cxx, false, true, nsym, pool,
+                                  out.body_at[g.body], out.body_end[g.body], out.lx, out.load)) {
+            out = PreloadedLibraryImage();
+            return false;
+        }
+    }
+    if (!have_runtime) {
+        out = PreloadedLibraryImage();
+        return false;
+    }
+    out.load.strings_seen = out.lx.strings.size();
+    auto chars = [](const u8* p) { return reinterpret_cast<const char*>(p); };
+    interner().set_base(blob, chars(starts), chars(slots), nsym, nslots);
+    set_first_non_keyword_sym(first_ident);
+    support_at = sup_at, support_end = r.end, support_nsym = nsym;
+    out.ready = true;
+    return true;
+}
+
+bool use_preloaded_library_image(
+    PreloadedLibraryImage& base, bool cxx, bool strict, const Vec<StringView>& headers, bool all_sections,
+    LexResult& lx, LibraryLoad& load
+) {
+    if (!base.ready) return false;
+    const bool match_base = (cxx == base.cxx && strict == base.strict && x87_long_double == base.x87);
+    if (match_base) {
+        lx = std::move(base.lx);
+        load = std::move(base.load);
+        base.ready = false;
+        if (headers.empty() && !all_sections) return true;
+        for (const auto& g : base.dir) {
+            if (g.kind != 1 || g.cxx != (cxx ? 1 : 0) || g.strict != (strict ? 1 : 0)) continue;
+            if (!prelude_section_wanted(g.names, headers, cxx && all_sections)) continue;
+            if (!load_image_seg_entry(g.kind, g.body, g.names, cxx, strict, true, base.nsym, base.pool,
+                                      base.body_at[g.body], base.body_end[g.body], lx, load)) {
+                lx = LexResult();
+                return false;
+            }
+        }
+        load.strings_seen = lx.strings.size();
+        return true;
+    }
+    // Cross-mode fallback (e.g., strict or C/C++ mismatch): reuse already-loaded interner, load requested segments.
+    base.lx = LexResult();
+    base.load = LibraryLoad();
+    base.ready = false;
+    lx = LexResult();
+    load = LibraryLoad();
+    load.nsym = base.nsym, load.trusted = true;
+    load.nbody = base.nbody, load.post_at = base.post_at, load.posts = base.posts;
+    bool have_runtime = false;
+    for (const auto& g : base.dir) {
+        if (g.cxx != (cxx ? 1 : 0) || g.strict != (strict ? 1 : 0)) continue;
+        bool want = (g.kind == 0) || (g.kind == 2 && x87_long_double)
+            || (g.kind == 1 && prelude_section_wanted(g.names, headers, cxx && all_sections));
+        if (!want) continue;
+        have_runtime |= (g.kind == 0);
+        if (!load_image_seg_entry(g.kind, g.body, g.names, cxx, strict, true, base.nsym, base.pool,
+                                  base.body_at[g.body], base.body_end[g.body], lx, load)) {
+            lx = LexResult();
+            return false;
+        }
+    }
+    if (!have_runtime) return false;
+    load.strings_seen = lx.strings.size();
     return true;
 }
 

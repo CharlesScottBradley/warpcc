@@ -511,7 +511,7 @@ struct ZygoteWorker {
         }
     }
 
-    bool ensure_started_locked(const std::string& warpcc_bin, std::string& err) {
+    bool ensure_started_locked(const std::string& warpcc_bin, int language, std::string& err) {
         if (srv_fd >= 0 && srv_pid > 0) return true;
         stop_locked();
 
@@ -551,7 +551,8 @@ struct ZygoteWorker {
 
         std::string a0 = warpcc_bin;
         std::string a1 = "--jit-server";
-        char* argv[] = {a0.data(), a1.data(), nullptr};
+        std::string a2 = (language == WARPCC_LANG_C23) ? "--jit-lang=c" : "--jit-lang=c++";
+        char* argv[] = {a0.data(), a1.data(), a2.data(), nullptr};
 
         auto env_storage = build_scrubbed_env();
         std::vector<char*> envp;
@@ -816,6 +817,7 @@ struct WarpccJitCtx {
     bool allow_default_dlsym = false;
     bool allow_host_includes = false;
     int compile_timeout_ms = kDefaultTimeoutMs;
+    int language = WARPCC_LANG_CXX23;
     std::unordered_map<std::string, void*> host_syms;
     std::vector<std::string> extra_flags;
 
@@ -872,6 +874,7 @@ void warpcc_jit_opts_init(WarpccJitOpts* opts) {
     opts->allow_host_includes = 0;
     opts->compile_timeout_ms = kDefaultTimeoutMs;
     opts->max_workers = kDefaultWorkers;
+    opts->language = WARPCC_LANG_CXX23;
 }
 
 WarpccJitCtx* warpcc_jit_create(const WarpccJitOpts* opts, char** err_out) {
@@ -894,6 +897,7 @@ WarpccJitCtx* warpcc_jit_create(const WarpccJitOpts* opts, char** err_out) {
             ctx->allow_default_dlsym = (opts->allow_default_dlsym != 0);
             ctx->allow_host_includes = (opts->allow_host_includes != 0);
             ctx->compile_timeout_ms = (opts->compile_timeout_ms == 0) ? kDefaultTimeoutMs : opts->compile_timeout_ms;
+            ctx->language = (opts->language == WARPCC_LANG_C23) ? WARPCC_LANG_C23 : WARPCC_LANG_CXX23;
             if (opts->max_workers > 0) n_workers = std::min(opts->max_workers, 32);
             if (opts->host_syms) {
                 for (size_t i = 0; i < opts->n_host_syms; ++i) {
@@ -931,7 +935,7 @@ WarpccJitCtx* warpcc_jit_create(const WarpccJitOpts* opts, char** err_out) {
         std::string err;
         {
             std::lock_guard<std::mutex> lk(ctx->workers[0]->mu);
-            if (!ctx->workers[0]->ensure_started_locked(ctx->warpcc_bin, err)) {
+            if (!ctx->workers[0]->ensure_started_locked(ctx->warpcc_bin, ctx->language, err)) {
                 set_out_str(err_out, err);
                 return nullptr;
             }
@@ -979,9 +983,14 @@ int warpcc_jit_compile_blob(
         }
 
         std::vector<std::string> flags;
-        flags.push_back("-std=c++23");
-        flags.push_back(ctx->opt_level == 0 ? "-O0" : "-O3");
-        flags.push_back("-fno-exceptions");
+        if (ctx->language == WARPCC_LANG_C23) {
+            flags.push_back("-std=c23");
+            flags.push_back(ctx->opt_level == 0 ? "-O0" : "-O3");
+        } else {
+            flags.push_back("-std=c++23");
+            flags.push_back(ctx->opt_level == 0 ? "-O0" : "-O3");
+            flags.push_back("-fno-exceptions");
+        }
         if (!ctx->enable_plugins) flags.push_back("--no-plugins");
         if (!ctx->allow_host_includes) flags.push_back("--no-host-includes");
 #if defined(__linux__)
@@ -1022,7 +1031,7 @@ int warpcc_jit_compile_blob(
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             std::string err;
-            if (!w.ensure_started_locked(ctx->warpcc_bin, err)) {
+            if (!w.ensure_started_locked(ctx->warpcc_bin, ctx->language, err)) {
                 set_out_str(diag_json_out, err);
                 return -1;
             }

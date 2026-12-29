@@ -3047,6 +3047,10 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
     if (lift) diag_set_no_warnings(true);
 }
 
+#if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
+static Ftl::PreloadedLibraryImage g_jit_preloaded_lib;
+#endif
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
@@ -3223,8 +3227,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;
-    bool from_image = load_library_image(img, img_size, cxx, opt.strict_std, sel.headers, sel.all, lx, load,
-                                         !Ftl::debug_env().libimage);
+    bool from_image = false;
+#if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
+    if (g_jit_preloaded_lib.ready && !Ftl::debug_env().libimage) {
+        from_image = use_preloaded_library_image(g_jit_preloaded_lib, cxx, opt.strict_std, sel.headers, sel.all, lx, load);
+        lib_from = "image (preloaded CoW)";
+    }
+#endif
+    if (!from_image)
+        from_image = load_library_image(img, img_size, cxx, opt.strict_std, sel.headers, sel.all, lx, load,
+                                        !Ftl::debug_env().libimage);
     if (!from_image) {
         lib_from = "source (no usable image)";
         if (img && !Ftl::debug_env().libimage && !library_image_current(img, img_size) && !Ftl::diag_no_warnings())
@@ -3970,8 +3982,16 @@ int main_on_large_stack(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "help") == 0) help(argc > 2 ? argv[2] : nullptr);
 #if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
     if (argc >= 2 && std::strcmp(argv[1], "--jit-server") == 0) {
+        bool jit_cxx = true;
+        for (int i = 2; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--jit-lang=c") == 0) jit_cxx = false;
+            else if (std::strcmp(argv[i], "--jit-lang=c++") == 0) jit_cxx = true;
+        }
         auto [lib_img, lib_img_size] = library_image();
-        return Ftl::JitServer::serve_loop(lib_img, lib_img_size, [](int child_argc, char** child_argv) -> int {
+        if (!Ftl::debug_env().libimage) {
+            preload_library_image_base(lib_img, lib_img_size, jit_cxx, g_jit_preloaded_lib);
+        }
+        return Ftl::JitServer::serve_loop(lib_img, lib_img_size, jit_cxx, [](int child_argc, char** child_argv) -> int {
             Options opt = parse_args(child_argc, child_argv);
             return compile_main(opt);
         });

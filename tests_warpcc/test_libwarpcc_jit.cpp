@@ -827,6 +827,119 @@ extern "C" int check_align_and_env() {
             check(::pthread_getspecific(host_key) == reinterpret_cast<void*>(0x1234)
                   && ::pthread_key_delete(host_key) == 0, "live_host_pthread_key_unharmed");
         }
+
+        // (i) v0.3.0: WARPCC_LANG_C23 pure C23 mode, zero-header speed, standby recovery, musttail, GNU vectors, header delta
+        {
+            WarpccJitOpts copts{};
+            warpcc_jit_opts_init(&copts);
+            copts.warpcc_bin = warpcc_bin;
+            copts.opt_level = 3;
+            copts.enable_plugins = 0;
+            copts.language = WARPCC_LANG_C23;
+            copts.max_workers = 1;
+            char* cerr = nullptr;
+            WarpccJitCtx* cctx = warpcc_jit_create(&copts, &cerr);
+            check(cctx != nullptr, "v03_c23_ctx_create", cerr ? cerr : "");
+            if (cerr) warpcc_jit_free(cerr);
+
+            if (cctx) {
+                const char* c_zero = R"C(
+typedef long long i64;
+i64 c23_sum_sq(const i64* a, i64 n) {
+    i64 s = 0;
+    for (i64 i = 0; i < n; ++i) s += a[i] * a[i] + 1;
+    return s;
+}
+)C";
+                WarpccJitMod* cm = must_compile_load(cctx, c_zero);
+                auto cfn = cm ? reinterpret_cast<int64_t (*)(const int64_t*, int64_t)>(warpcc_jit_sym(cm, "c23_sum_sq")) : nullptr;
+                int64_t arr[4] = {1, 2, 3, 4};
+                check(cfn && cfn(arr, 4) == (2 + 5 + 10 + 17), "v03_c23_zero_header_exec");
+                if (cm) warpcc_jit_unload(cm);
+
+                // Trigger a syntax error on the standby child, then confirm next compile recovers cleanly
+                const char* c_bad = "int broken( { return ; }\n";
+                char* cdiag = nullptr;
+                WarpccJitMod* bm = warpcc_jit_compile_and_load(cctx, c_bad, std::strlen(c_bad), nullptr, 0, &cdiag);
+                check(bm == nullptr, "v03_c23_standby_syntax_reject");
+                if (cdiag) warpcc_jit_free(cdiag);
+
+                // Zero-header portable GNU vector comparison + C23 header delta (#include <stdint.h>)
+                const char* c_vec = R"C(
+#include <stdint.h>
+typedef uint16_t v8u16 __attribute__((vector_size(16)));
+uint32_t c23_vec_range_count(const uint16_t* p, int64_t n, uint16_t lo, uint16_t hi) {
+    uint32_t cnt = 0;
+    v8u16 vlo = {lo, lo, lo, lo, lo, lo, lo, lo};
+    v8u16 vhi = {hi, hi, hi, hi, hi, hi, hi, hi};
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        v8u16 v;
+        __builtin_memcpy(&v, p + i, 16);
+        v8u16 m = (v >= vlo) & (v < vhi);
+        uint16_t lanes[8];
+        __builtin_memcpy(lanes, &m, 16);
+        for (int k = 0; k < 8; ++k) cnt += (lanes[k] != 0);
+    }
+    for (; i < n; ++i) cnt += (p[i] >= lo && p[i] < hi);
+    return cnt;
+}
+)C";
+                WarpccJitMod* vm = must_compile_load(cctx, c_vec);
+                auto vfn = vm ? reinterpret_cast<uint32_t (*)(const uint16_t*, int64_t, uint16_t, uint16_t)>(
+                                    warpcc_jit_sym(vm, "c23_vec_range_count"))
+                              : nullptr;
+                uint16_t vals[19];
+                uint32_t expect = 0;
+                for (int i = 0; i < 19; ++i) {
+                    vals[i] = static_cast<uint16_t>(1400 + i * 10);
+                    if (vals[i] >= 1460 && vals[i] < 1551) ++expect;
+                }
+                check(vfn && vfn(vals, 19, 1460, 1551) == expect, "v03_c23_standby_recovery_and_gnu_vec_delta");
+                if (vm) warpcc_jit_unload(vm);
+                warpcc_jit_destroy(cctx);
+            }
+
+            // Preloaded C++23 base: 0-header compile followed by header-delta (<vector>, <cmath>) on SAME zygote
+            const char* cpp_zero = R"CPP(
+extern "C" long long cpp_zero_hdr(long long x) { return x * 7 + 3; }
+)CPP";
+            WarpccJitMod* zm = must_compile_load(ctx, cpp_zero);
+            auto zfn = zm ? reinterpret_cast<long long (*)(long long)>(warpcc_jit_sym(zm, "cpp_zero_hdr")) : nullptr;
+            check(zfn && zfn(6) == 45, "v03_cpp23_preloaded_zero_header");
+            if (zm) warpcc_jit_unload(zm);
+
+            const char* cpp_delta = R"CPP(
+#include <vector>
+#include <cmath>
+extern "C" double cpp_header_delta(int n) {
+    std::vector<double> v;
+    for (int i = 1; i <= n; ++i) v.push_back(std::sqrt(static_cast<double>(i * i)));
+    double s = 0.0;
+    for (double x : v) s += x;
+    return s;
+}
+)CPP";
+            WarpccJitMod* dm = must_compile_load(ctx, cpp_delta);
+            auto dfn = dm ? reinterpret_cast<double (*)(int)>(warpcc_jit_sym(dm, "cpp_header_delta")) : nullptr;
+            check(dfn && std::fabs(dfn(10) - 55.0) < 1e-9, "v03_cpp23_preloaded_header_delta");
+            if (dm) warpcc_jit_unload(dm);
+
+            // FTLC 0.5.4/0.5.5 [[clang::musttail]]: 200,000-deep tail recursion with zero stack overflow
+            const char* cpp_tail = R"CPP(
+static long long tail_accum(long long n, long long acc) {
+    if (n <= 0) return acc;
+    [[clang::musttail]] return tail_accum(n - 1, acc + n);
+}
+extern "C" long long run_musttail(long long n) {
+    [[clang::musttail]] return tail_accum(n, 0);
+}
+)CPP";
+            WarpccJitMod* tm = must_compile_load(ctx, cpp_tail);
+            auto tfn = tm ? reinterpret_cast<long long (*)(long long)>(warpcc_jit_sym(tm, "run_musttail")) : nullptr;
+            check(tfn && tfn(200000) == 20000100000LL, "v03_musttail_200k_recursion");
+            if (tm) warpcc_jit_unload(tm);
+        }
     }
 
     warpcc_jit_destroy(ctx);
