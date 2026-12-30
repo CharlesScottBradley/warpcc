@@ -977,32 +977,35 @@ extern "C" double rel32_tail_probe(double x) {
                 const uint32_t ro_val = 0x12345678u;
                 const char sym_name[] = "probe_fn";
                 warpcc_wjit::WjitHeader hdr{};
-                std::memcpy(hdr.magic, warpcc_wjit::kMagic, 8);
-                hdr.version = warpcc_wjit::kVersion;
+                hdr.magic = warpcc_wjit::kWjitMagic;
                 hdr.arch = warpcc_wjit::WJIT_ARCH_X64;
+#if defined(__APPLE__)
+                hdr.os = warpcc_wjit::WJIT_OS_MACOS;
+#else
+                hdr.os = warpcc_wjit::WJIT_OS_LINUX;
+#endif
                 hdr.flags = 0;
                 hdr.code_size = sizeof(code_bytes);
+                hdr.code_align = 16;
                 hdr.rodata_size = sizeof(ro_val);
+                hdr.rodata_align = 4;
                 hdr.data_size = 0;
                 hdr.bss_size = 0;
-                hdr.rodata_align = 4;
-                hdr.data_align = 8;
-                hdr.bss_align = 8;
+                hdr.rw_align = 8;
+                hdr.init_offset = warpcc_wjit::kNoOffset;
+                hdr.fini_offset = warpcc_wjit::kNoOffset;
+                hdr.mod_id_offset = warpcc_wjit::kNoOffset;
                 hdr.n_imports = 0;
                 hdr.n_exports = 1;
                 hdr.n_code_relocs = 1;
                 hdr.n_data_relocs = 0;
                 hdr.strtab_size = sizeof(sym_name);
-                hdr.init_offset = UINT32_MAX;
-                hdr.fini_offset = UINT32_MAX;
-                hdr.mod_id_offset = UINT32_MAX;
-                hdr.tcb_offset = UINT32_MAX;
 
                 warpcc_wjit::WjitExport exp{};
                 exp.name_off = 0;
                 exp.seg = warpcc_wjit::WJIT_SEG_CODE;
-                exp.offset = 0;
-                exp.kind = warpcc_wjit::WJIT_EXP_FUNC;
+                exp.off = 0;
+                exp.is_data = 0;
 
                 warpcc_wjit::WjitCodeReloc rel{};
                 rel.at = 2;
