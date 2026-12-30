@@ -73,6 +73,7 @@ jobs:
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
+          WARPCC_JIT_RELAX_TIMING: "1"
         run: |
           set -euo pipefail
           make test-libjit

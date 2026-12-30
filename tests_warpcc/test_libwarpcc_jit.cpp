@@ -116,6 +116,7 @@ double bench_subprocess_cold_ms(const char* warpcc_bin) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* warpcc_bin = (argc >= 2 && argv[1][0] != '\0') ? argv[1] : "./build/warpcc";
     std::printf("=== libwarpcc JIT test suite (%s) ===\n", warpcc_bin);
 
@@ -784,14 +785,20 @@ extern "C" int check_align_and_env() {
             uint8_t* vb = nullptr;
             size_t vl = 0;
             if (warpcc_jit_compile_blob(ctx, s, std::strlen(s), &vb, &vl, nullptr) == 0 && vb) {
-                // Unaligned init_offset=1
+                // Invalid init_offset: unaligned (1) on ARM64, out-of-range (code_size) on x86-64
                 std::vector<uint8_t> m1(vb, vb + vl);
                 warpcc_wjit::WjitHeader h{};
                 std::memcpy(&h, m1.data(), sizeof(h));
+#if defined(__aarch64__)
                 h.init_offset = 1;
+#else
+                h.init_offset = h.code_size;
+#endif
                 std::memcpy(m1.data(), &h, sizeof(h));
                 char* e1 = nullptr;
-                check(warpcc_jit_load_blob(ctx, m1.data(), m1.size(), nullptr, 0, &e1) == nullptr, "reject_unaligned_init_offset");
+                WarpccJitMod* bad_m1 = warpcc_jit_load_blob(ctx, m1.data(), m1.size(), nullptr, 0, &e1);
+                check(bad_m1 == nullptr, "reject_invalid_init_offset");
+                if (bad_m1) warpcc_jit_unload(bad_m1);
                 warpcc_jit_free(e1);
 
                 // Reloc addend = INT64_MAX & cross-arch reloc kind
