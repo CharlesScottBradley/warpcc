@@ -239,7 +239,8 @@ inline void verify_warpdb_udfs(const Program& prog, const Module& mod) {
 
                 // Pure TLS/compiler/math-barrier hooks that never perform user-visible side effects
                 if (udf_detail::is_pure_decl_only_callee(callee->name)) continue;
-                if (callee->is_runtime && (callee->name == "__ftl_opaque" || callee->name == "__ftl_force_eval")) continue;
+                if (callee->is_runtime && (callee->name == "__ftl_opaque" || callee->name == "__ftl_force_eval"
+                    || callee->name == "__ftl_fma_check")) continue;
 
                 // Explicit allocator boundary (blocked everywhere except inside [[warpdb::arena]] GSArena)
                 if (udf_detail::is_allocator_boundary(callee->name)) {
