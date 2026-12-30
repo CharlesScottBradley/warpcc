@@ -78,11 +78,11 @@ int main() {{
     int64_t b[6] = {{5, 15, 25, 35, 45, 55}};
     double f[4] = {{1.5, 2.5, 3.5, 4.5}};
     double got = stress_call(fn, a, b, f, 1);
-    // a[1..4] = 20,30,40,50; b[1..4] = 15,25,35,45
+    // a[1..4] = 20,30,40,50; b[1..4] = 15,25,35,45; f[1..2] = 2.5,3.5
     // args: 45, 40, 25, 20, 15, 30, 35, 50
-    // s = 45*1 + 40*2 + 25*3 + 20*4 + 15*5 + 30*6 + 35*7 + 50*8 = 45+80+75+80+75+180+245+400 = 1180
-    // d0 = 2.5 + 30*0.25 = 10.0, d1 = 3.5 + 45*0.5 = 26.0 => 1180 + 100 + 2600 = 3880.0
-    double expect = 3880.0;
+    // s = 45*1 + 40*2 + 25*3 + 20*4 + 15*5 + 30*6 + 35*7 + 50*8 = 1180
+    // d0 = 2.5 + 30*0.25 = 10.0, d1 = 3.5 + 35*0.5 = 21.0 => 1180 + 100 + 2100 = 3380.0
+    double expect = 3380.0;
     if (std::fabs(got - expect) > 1e-9) {{
         std::printf("MISMATCH got=%.6f expect=%.6f\\n", got, expect);
         return 3;
@@ -97,7 +97,7 @@ int main() {{
             r = run([cc, "-std=c++23", "-O3", drv_cpp, "-o", drv_bin])
             assert r.returncode == 0, f"build drv failed: {r.stderr}"
             rr = run([drv_bin])
-            assert rr.returncode == 0 and "R10_DLSYM_OK 3880.0" in rr.stdout, f"drv failed: {rr.stdout} {rr.stderr}"
+            assert rr.returncode == 0 and "R10_DLSYM_OK 3380.0" in rr.stdout, f"drv failed: {rr.stdout} {rr.stderr}"
             if shutil.which("objdump"):
                 dis = run(["objdump", "-d", drv_bin]).stdout
                 assert re.search(r"callq?\s+\*%r10\b", dis), "expected callq *%r10 for x64 __ftl_fnptr_raw"
