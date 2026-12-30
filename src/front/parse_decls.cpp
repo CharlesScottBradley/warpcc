@@ -7605,7 +7605,9 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         g->tls = ds.is_tls;
         g->is_const = cxx() ? decl_const(ty, ds) : c_const;
         g->extern_c = !in_runtime() && (user_extern_c_ || !cxx()) && !decl_internal_ && !ds.static_kw;
-        g->internal_linkage = in_runtime() || decl_internal_ || ds.static_kw || (cur_ns_ && nss_[cur_ns_].sym == 0);
+        bool anon_ns = false;
+        for (u32 ns = cur_ns_; ns && !anon_ns; ns = nss_[ns].parent) anon_ns = (nss_[ns].sym == 0);
+        g->internal_linkage = in_runtime() || decl_internal_ || ds.static_kw || anon_ns;
         g->data().assign(ty->size, 0);
         declare(name, EntryKind::Var, g, 0, loc);
         prog_.globals.push_back(g);
@@ -7696,6 +7698,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     bool fresh = false;
     if (prev && prev->kind == EntryKind::Var && prev->depth == 0 && prev->ns == cur_ns_) {
         g = static_cast<Var*>(prev->p);
+        if (!in_runtime() && (user_extern_c_ || !cxx()) && !decl_internal_ && !ds.static_kw) g->extern_c = true;
         unit_shared(g, loc);
         if (cxx() && tu_main_lines_ && ds.is_extern && !in_runtime() && !in_tu_main(loc)
             && any_of(tu_local_, [&](const Pair<u32, void*>& l) { return l.second == g; }))

@@ -9,6 +9,7 @@
 namespace Ftl::Plugins::WarpdbSchema {
 
 using Ftl::Plugin::FileIn;
+using Ftl::Plugin::iequal;
 using Ftl::Plugin::LiteralIn;
 using Ftl::Plugin::Out;
 
@@ -28,14 +29,8 @@ bool is_ident_char(char c) {
 bool is_ws(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 }
-char lower_ascii(char c) {
-    return (c >= 'A' && c <= 'Z') ? char(c | 0x20) : c;
-}
 bool ieq(StringView a, StringView b) {
-    if (a.size() != b.size()) return false;
-    for (usize i = 0; i < a.size(); ++i)
-        if (lower_ascii(a[i]) != lower_ascii(b[i])) return false;
-    return true;
+    return iequal(a, b);
 }
 
 String validate_ident(StringView n) {
@@ -554,7 +549,7 @@ FTLC_PLUGIN({
     .grammar = "source.sql",
     .language = "sql",
     .literal = Ftl::Plugins::WarpdbSchema::wsql_literal,
-    .providers = {".warpdb.json", ".meta.json", "table.meta.json"},
+    .providers = {".warpdb.json", ".meta.json"},
     .provide = Ftl::Plugins::WarpdbSchema::provide_schema,
     .support_headers = {"array", "cstdint", "optional", "string", "string_view"},
 });

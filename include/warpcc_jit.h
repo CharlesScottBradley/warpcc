@@ -1,7 +1,7 @@
 /* MIT License, see LICENSE
  * Copyright (c) 2026 Charles Scott Bradley
  *
- * libwarpcc: Zero-disk, W^X in-process C23/C++23 JIT library backed by warpcc (FTLC 0.5.5 base).
+ * libwarpcc: Zero-disk, W^X in-process C23/C++23 JIT library backed by warpcc (FTLC 0.5.6 base).
  */
 
 #ifndef WARPCC_JIT_H
@@ -41,7 +41,7 @@ typedef struct WarpccJitOpts {
     /* v0.2 security, isolation & concurrency controls (zero-init gives secure defaults): */
     int                  allow_default_dlsym; /* 0 = closed-world (host_syms + runtime OS only); 1 = allow RTLD_DEFAULT */
     int                  allow_host_includes; /* 0 = embedded stdlib only (--no-host-includes); 1 = allow host #include */
-    int                  compile_timeout_ms;  /* 0 = default (30000 ms), <0 = disable timeout */
+    int                  compile_timeout_ms;  /* 0 = default (30000 ms), <0 = disable client wait (60s server safety cap) */
     int                  max_workers;         /* 0 = default (4 concurrent compiler zygote workers) */
     /* v0.3 language mode (trailing field, zero-init = WARPCC_LANG_CXX23): */
     int                  language;            /* WARPCC_LANG_CXX23 (0) or WARPCC_LANG_C23 (1) */

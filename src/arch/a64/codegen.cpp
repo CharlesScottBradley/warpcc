@@ -4423,6 +4423,21 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         else emit_block_copy(a, n == "memmove");
         return true;
     }
+    if (n == "__ftl_shared_tls_dtor_addr") {
+        if (Function* dt = find_function(m, "__ftl_shared_tls_dtor")) {
+            a.ins(adr(X0, 2 * 4));
+            a.ins(ret());
+            a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+            a.ins(mov_sp(FP, SP));
+            emit_call(out, dt);
+            a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
+            a.ins(ret());
+        } else {
+            a.ins(movz(1, X0, 0));
+            a.ins(ret());
+        }
+        return true;
+    }
     if (n == "__ftl_vdso_call") {
         a.ins(br(2));
         return true;
@@ -4639,6 +4654,7 @@ void Executable::write(const char* path) {
     link.symbols = opts_.symbols;
     link.pie = opts_.pie;
     link.shared = opts_.shared;
+    link.emit_jit_blob = opts_.emit_jit_blob;
     link.install_name = opts_.install_name;
     link.rpaths = opts_.rpaths;
     Vec<u32> text = std::move(s_->entry.a.code);

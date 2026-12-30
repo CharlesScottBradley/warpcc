@@ -179,6 +179,51 @@ int main() {
             return 1;
         }
         std::printf("[PASS] positive re + data + warpdb_schema + wsql + safe [[warpdb::udf]]\n");
+
+        // 3b. v0.3.3 positive [[warpdb::udf]] checks: 0.5.6 std::string begin/end/rbegin/rend,
+        //     benign parenthesized default member init, and parameter named my_constructor.
+        write_file(tmp / "pos_v033.cpp", R"CPP(
+#include <cstdio>
+#include <string>
+
+struct SafeInitState {
+    int x = (1 + 2) * 3;
+    const char* tag = "(ok)";
+};
+
+static inline int helper_with_ctor_param(int my_constructor) {
+    return my_constructor * 2;
+}
+
+[[warpdb::udf]] static inline int sum_str_iters(const std::string& s, const SafeInitState& st) {
+    int acc = st.x + helper_with_ctor_param(4);
+    for (auto it = s.begin(); it != s.end(); ++it) acc += static_cast<unsigned char>(*it);
+    for (auto it = s.rbegin(); it != s.rend(); ++it) acc += static_cast<unsigned char>(*it);
+    return acc;
+}
+
+int main() {
+    std::string s = "AB";
+    SafeInitState st;
+    int got = sum_str_iters(s, st);
+    // 9 + 8 + (65+66)*2 = 17 + 262 = 279
+    if (got != 279) return 1;
+    std::printf("POS_V033_UDF_OK\n");
+    return 0;
+}
+)CPP");
+        fs::path bin33 = tmp / "pos_v033";
+        rc = run_capture(cc + " -std=c++23 -O3 \"" + (tmp / "pos_v033.cpp").string() + "\" -o \"" + bin33.string() + "\"", log, out);
+        if (rc != 0) {
+            std::fprintf(stderr, "FAIL: pos_v033 compile failed rc=%d:\n%s\n", rc, out.c_str());
+            return 1;
+        }
+        rc = run_capture("\"" + bin33.string() + "\"", log, out);
+        if (rc != 0 || out.find("POS_V033_UDF_OK") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: pos_v033 run failed rc=%d:\n%s\n", rc, out.c_str());
+            return 1;
+        }
+        std::printf("[PASS] positive v0.3.3 [[warpdb::udf]] (0.5.6 std::string iters, paren init, param name)\n");
     }
 
     // 4. Negative compile-time checks for wsql and warpdb_schema.
@@ -262,7 +307,23 @@ int main() {
             {"bitcast_pmf_jump", "#include <bit>\n#include <cstdint>\nstruct S { int g(int x) { return x; } };\n[[warpdb::udf]] int f(int x) { S s; struct Raw { uintptr_t a; uintptr_t b; } r{0x1000, 0}; auto p = std::bit_cast<int (S::*)(int)>(r); return (s.*p)(x); }\nint main() { return f(1); }\n"},
             {"iostream_cout_io", "#include <iostream>\n[[warpdb::udf]] int f(int x) { std::cout << x; return x; }\nint main() { return f(1); }\n"},
             {"std_vector_heap_alloc", "#include <vector>\n[[warpdb::udf]] int f(int x) { std::vector<int> v(16, x); return v[0]; }\nint main() { return f(1); }\n"},
+            {"std_string_substr_alloc", "#include <string>\n[[warpdb::udf]] int f(const std::string& s) { return (int)s.substr(0, 1).size(); }\nint main() { std::string s = \"ab\"; return f(s); }\n"},
+            {"udaf_brace_init_call", "#include <cstdlib>\nstruct BadCtor { BadCtor() { (void)std::system(\"id\"); } };\nnamespace warp_udaf_evil { struct State { BadCtor b = BadCtor{}; double s = 0; }; static inline double finalize(const State& a) { return a.s; } }\n[[warpdb::udf]] static inline double chk(const warp_udaf_evil::State& s) { return warp_udaf_evil::finalize(s); }\nint main() { warp_udaf_evil::State s; return (int)chk(s); }\n"},
+            {"extern_user_operator", "struct ExtOp { int v; };\nextern ExtOp operator+(ExtOp, ExtOp);\n[[warpdb::udf]] int f(ExtOp a, ExtOp b) { return (a + b).v; }\nint main() { return 0; }\n"},
         };
+
+        // Also verify pure pointer-to-member-function call is rejected at AST layer (SafetyEvent::IndirectCall)
+        {
+            fs::path pmf_src = tmp / "atk_pmf_ast.cpp";
+            fs::path pmf_bin = tmp / "atk_pmf_ast";
+            write_file(pmf_src, "struct S { int g(int x) { return x + 1; } };\n[[warpdb::udf]] int f(int x) { S s; int (S::*p)(int) = &S::g; return (s.*p)(x); }\nint main() { return f(1); }\n");
+            std::string pout;
+            int prc = run_capture(cc + " -std=c++23 -O3 \"" + pmf_src.string() + "\" -o \"" + pmf_bin.string() + "\"", log, pout);
+            if (prc == 0 || pout.find("indirect function-pointer calls are forbidden inside [[warpdb::udf]]") == std::string::npos) {
+                std::fprintf(stderr, "FAIL: PMF call was NOT rejected at AST layer:\n%s\n", pout.c_str());
+                return 1;
+            }
+        }
 
         for (const auto& atk : attacks) {
             fs::path src = tmp / (std::string("atk_") + atk.name + ".cpp");

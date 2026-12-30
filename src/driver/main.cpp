@@ -19,9 +19,9 @@
 
 #include "backend/backend.h"
 #include "os/dyn_import.h"
+#include "ir/udf_verify.h"
 #if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
 #include "os/jit_server.h"
-#include "ir/udf_verify.h"
 #endif
 #include "front/libimage.h"
 #include "plugin/emit.h"
@@ -1005,8 +1005,10 @@ Options parse_args(int argc, char** argv) {
                 StringView flag = StringView(a).substr(at, e - at);
                 if (Ftl::target_can_pie && (flag == "-pie" || flag == "--pie" || flag == "-static-pie" || flag == "-pic-executable" || flag == "--pic-executable")) o.link.pie = true;
                 if (Ftl::target_can_pie && (flag == "-no-pie" || flag == "--no-pie")) o.link.pie = false;
-                if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable")
-                    option_error("'%s': FTLC does not support shared libraries (it writes static executables)", a.c_str());
+                if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable") {
+                    o.shared = true;
+                    continue;
+                }
                 if (e == v && e < a.size() && (flag == "-l" || flag == "-L" || flag == "-z")) v = e + 1, e = min(a.find(',', v), a.size());
                 if (e > v && a.compare(at, 2, "-l") == 0) o.libs.push_back({o.inputs.size(), a.substr(v, e - v)});
                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
@@ -1245,10 +1247,9 @@ Options parse_args(int argc, char** argv) {
                                     + (s.empty() ? String() : "; did you mean '-W" + s + "'?"));
         } else if (a.starts_with("-W")) continue;
         else if (Ftl::arch_info.arch == Ftl::Arch::A64
-                 && (a == "-mdotprod" || a == "-mno-dotprod" || a.starts_with("-march=") || a.starts_with("-mcpu=")
-                     || a.ends_with("outline-atomics"))) {
+                 && (a.starts_with("-march=") || a.starts_with("-mcpu=") || a.ends_with("outline-atomics"))) {
             bool arch = a.starts_with("-march=");
-            bool native_lse = true;
+            bool native_lse = Ftl::target_os_macos;
 #if defined(__linux__) && defined(__aarch64__)
             native_lse = (::getauxval(AT_HWCAP) & (1UL << 8)) != 0;
 #endif
@@ -2706,6 +2707,10 @@ struct ProviderPass {
     }
 
     String provide(const String& rel, Ftl::SrcLoc at, const String* dir, bool type, Vec<Ftl::Token>& dst) {
+        if (x && !x->allow_host_includes) {
+            error(at, "host file access via __import is disabled under --no-host-includes");
+            return "";
+        }
         Vec<String> bases;
         if (!rel.empty() && rel[0] == '/') {
             bases.push_back("");
@@ -3237,13 +3242,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;
     bool from_image = false;
+    bool preloaded_used = false;
 #if !defined(__ftl_windows__) && !defined(FTL_OS_WASI)
     if (g_jit_preloaded_lib.ready && !Ftl::debug_env().libimage) {
+        preloaded_used = true;
         from_image = use_preloaded_library_image(g_jit_preloaded_lib, cxx, opt.strict_std, sel.headers, sel.all, lx, load);
+        if (!from_image) Ftl::fatal("failed to initialize preloaded library image");
         lib_from = "image (preloaded CoW)";
     }
 #endif
-    if (!from_image)
+    if (!from_image && !preloaded_used)
         from_image = load_library_image(img, img_size, cxx, opt.strict_std, sel.headers, sel.all, lx, load,
                                         !Ftl::debug_env().libimage);
     if (!from_image) {
@@ -3260,6 +3268,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         lex_prelude(sel, cxx, lx);
     }
     lex_options.cxx = cxx;
+    lex_options.allow_host_includes = !opt.no_host_includes;
     lex_options.openmp = opt.openmp
         || (front_units && any_of(*units, [](const Unit& u) { return u.predefs.contains("_OPENMP 201511"); }));
     MixedLibrary mixed_lib{&load, {}};
@@ -3648,9 +3657,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         // Shared libraries (.so / .dylib) forward environment calls to the host process's libc/libSystem
         // so changes made by the host or the library stay synchronized. Keep WJIT blobs closed-world.
         if (mod.shared && !opt.emit_jit_blob) {
-            const String host_lib = Ftl::target_os_macos ? String("env") : String();
+            const String host_lib = Ftl::target_os_macos ? String("env") : String("libc.so.6");
             std::erase_if(mod.funcs, [&](IR::Function* f) {
-                if (!f->is_runtime || f->blocks.empty()
+                if (!f->is_runtime || f->user_body || f->blocks.empty()
                     || (f->name != "getenv" && f->name != "setenv" && f->name != "unsetenv" && f->name != "putenv"))
                     return false;
                 f->blocks.clear();
@@ -3678,7 +3687,6 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     } else if constexpr (Ftl::target_os_macos) {
         mod.indirect_tls = mod.shared;
     }
-    mod.install_name = opt.install_name;
     mod.max_memory = opt.max_memory;
     mod.null_checks = !opt.link.delete_null_checks || (Ftl::sanitize.checks & Ftl::SanNull);
     mod.zmm = opt.zmm && (opt.isa & Avx512);
@@ -3695,7 +3703,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie && !(Ftl::target_os_linux && dyn_linux && !opt.shared);
+    if (opt.link.pie && !co.pie && !Ftl::diag_no_warnings())
+        Ftl::diag_driver_message(false, "ignoring -pie for dynamic Linux executable (emits fixed-address ET_EXEC)");
     co.shared = opt.shared;
+    co.emit_jit_blob = opt.emit_jit_blob;
     co.install_name = opt.install_name;
     co.rpaths = opt.rpaths;
     Backend::Executable exe(co);
@@ -3780,9 +3791,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (cache_session) cache_session->inputs_done();
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
-    Ftl::Backend::emit_jit_blob_mode = opt.emit_jit_blob;
     exe.write(opt.output.c_str());
-    Ftl::Backend::emit_jit_blob_mode = false;
     Ftl::output_copy = nullptr;
     if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
     {
@@ -4015,7 +4024,7 @@ int main_on_large_stack(int argc, char** argv) {
         }
         auto [lib_img, lib_img_size] = library_image();
         if (!Ftl::debug_env().libimage) {
-            preload_library_image_base(lib_img, lib_img_size, jit_cxx, g_jit_preloaded_lib);
+            preload_library_image_base(lib_img, lib_img_size, jit_cxx, g_jit_preloaded_lib, true);
         }
         return Ftl::JitServer::serve_loop(lib_img, lib_img_size, jit_cxx, [](int child_argc, char** child_argv) -> int {
             Options opt = parse_args(child_argc, child_argv);

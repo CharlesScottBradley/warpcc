@@ -223,7 +223,18 @@ struct ViewMaker {
                 n = p.toks_[j].kind;
                 bool init = n == Tok::Assign || n == Tok::LBrace;
                 from = init ? expr_end(j + (n == Tok::Assign)) : j;
-                if (init) v.init = text(j + (n == Tok::Assign), from);
+                if (init) {
+                    usize ib = j + (n == Tok::Assign);
+                    v.init = text(ib, from);
+                    for (usize tk = ib; tk + 1 < from; ++tk) {
+                        Tok k0 = p.toks_[tk].kind, k1 = p.toks_[tk + 1].kind;
+                        if ((k0 == Tok::Ident || k0 == Tok::RParen || k0 == Tok::Gt)
+                            && (k1 == Tok::LParen || k1 == Tok::LBrace)) {
+                            v.init_may_call = true;
+                            break;
+                        }
+                    }
+                }
                 break;
             }
             if (own_attrs)
@@ -645,6 +656,15 @@ usize Parser::note_call(Func* callee, StringView name, Type* object, const Vec<E
     return view_calls_.size() - 1;
 }
 
+void Parser::note_safety_event(Plugin::SafetyEvent::Kind kind, SrcLoc loc) {
+    if (collecting_ || in_support_ || (fn_ && fn_->runtime) || pos_ < user_start_ || !loc.line || diag_quiet()
+        || in_pattern_ || (fn_ && fn_ == trailing_fn_) || in_runtime())
+        return;
+    bool ns_init = depth() == 0 && class_body_depth_ == 0;
+    if (!ns_init && !fn_) return;
+    view_safety_events_.push_back({ns_init ? nullptr : fn_, kind, loc, cur_ns_});
+}
+
 Expr* Parser::call_overload_set_noted(const Entry* e, Vec<Expr*>& args, Vec<TArg>* explicit_args, SrcLoc loc) {
     usize r = ~usize{0};
     if (e && e->kind == EntryKind::Func) {
@@ -774,10 +794,19 @@ Unique<Plugin::Program> Parser::build_view() {
         if (!a.member) it->second->attrs.push_back(std::move(attr));
     }
     vm.link_enums();
-    auto home = [&](const ViewCall& c) -> Plugin::Decl* {
-        if (!c.in) return ns_decl(ns_decl, c.ns);
-        auto it = vm.decls.find(c.in);
-        const Func* f = c.in;
+    for (auto [f, dtor, prio] : init_fns_) {
+        (void)dtor;
+        (void)prio;
+        Func* cur = f;
+        while (cur && cur->link) cur = cur->link;
+        if (auto it = vm.decls.find(cur); it != vm.decls.end()) it->second->is_init_attr = true;
+        if (f != cur)
+            if (auto it = vm.decls.find(f); it != vm.decls.end()) it->second->is_init_attr = true;
+    }
+    auto home_of = [&](const Func* in, u32 ns) -> Plugin::Decl* {
+        if (!in) return ns_decl(ns_decl, ns);
+        auto it = vm.decls.find(in);
+        const Func* f = in;
         for (; it == vm.decls.end() && f->cls && f->cls->sd && f->cls->sd->is_closure && f->used_from;)
             f = f->used_from, it = vm.decls.find(f);
         if (it != vm.decls.end()) return it->second;
@@ -789,7 +818,10 @@ Unique<Plugin::Program> Parser::build_view() {
         return d;
     };
     Vec<Plugin::Decl*> homes;
-    for (const ViewCall& c : view_calls_) homes.push_back(c.dropped ? nullptr : home(c));
+    for (const ViewCall& c : view_calls_) homes.push_back(c.dropped ? nullptr : home_of(c.in, c.ns));
+    for (const ViewSafetyEvent& ev : view_safety_events_) {
+        if (Plugin::Decl* in = home_of(ev.in, ev.ns)) in->safety_events.push_back({ev.kind, vm.pos(ev.loc)});
+    }
     StringView call_line;
     u32 call_line_no = 0;
     for (usize ci = 0; ci < view_calls_.size(); ++ci) {

@@ -790,12 +790,32 @@ unsigned long __ftl_tls_key;
 int __ftl_argc;
 char** __ftl_argv;
 struct __ftl_mac_stls_node {
+  struct __ftl_mac_stls_node* prev;
   struct __ftl_mac_stls_node* next;
   char* map;
   long bytes;
 };
 static struct __ftl_mac_stls_node* __ftl_mac_stls_head;
 static int __ftl_mac_stls_lock;
+__attribute__((noinline)) void __ftl_shared_tls_dtor(void* arg) {
+  if (!arg) return;
+  unsigned long cookie = (unsigned long)&__ftl_tls_info[0];
+  if (((unsigned long*)arg)[6] != cookie) return;
+  struct __ftl_mac_stls_node* node = (struct __ftl_mac_stls_node*)((void**)arg)[7];
+  if (!node) return;
+  __ftl_mutex_lock(&__ftl_mac_stls_lock);
+  if (node->prev) node->prev->next = node->next;
+  else if (__ftl_mac_stls_head == node) __ftl_mac_stls_head = node->next;
+  if (node->next) node->next->prev = node->prev;
+  char* map = node->map;
+  long bytes = node->bytes;
+  __ftl_mutex_unlock(&__ftl_mac_stls_lock);
+  if (map && bytes > 0) __darwin_munmap(map, (unsigned long)bytes);
+}
+__attribute__((noinline)) void* __ftl_shared_tls_dtor_addr(void) {
+  if ((unsigned long)&__ftl_tls_info[0] == 1UL) __ftl_shared_tls_dtor(0);
+  return 0;
+}
 [[ftl::hooks(rt_shared_tls_get = __ftl_shared_tls_get)]];
 __attribute__((noinline)) void* __ftl_shared_tls_get(void) {
   unsigned long key = (unsigned long)__FTL_LOAD8((long*)&__ftl_tls_key);
@@ -804,7 +824,7 @@ __attribute__((noinline)) void* __ftl_shared_tls_get(void) {
     key = __ftl_tls_key;
     if (!key) {
       unsigned long nk = 0;
-      if (__darwin_pthread_key_create(&nk, 0) == 0) {
+      if (__darwin_pthread_key_create(&nk, __ftl_shared_tls_dtor_addr()) == 0) {
         __ftl_tls_key = nk;
         __ftl_tls_slot = (long)nk * 8;
         key = nk;
@@ -825,13 +845,17 @@ __attribute__((noinline)) void* __ftl_shared_tls_get(void) {
   char* map = (char*)r;
   char* tcb = (char*)(((unsigned long)(map + hdr + tls) + (unsigned long)(align - 1)) & ~(unsigned long)(align - 1));
   *(char**)tcb = tcb;
+  ((unsigned long*)tcb)[6] = (unsigned long)&__ftl_tls_info[0];
   if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
   if (init > 0) memcpy(tcb - init, (char*)__ftl_tls_info[0] + (tls - init), (unsigned long)init);
   struct __ftl_mac_stls_node* node = (struct __ftl_mac_stls_node*)map;
+  node->prev = 0;
   node->map = map;
   node->bytes = bytes;
+  ((void**)tcb)[7] = (void*)node;
   __ftl_mutex_lock(&__ftl_mac_stls_lock);
   node->next = __ftl_mac_stls_head;
+  if (__ftl_mac_stls_head) __ftl_mac_stls_head->prev = node;
   __ftl_mac_stls_head = node;
   __ftl_mutex_unlock(&__ftl_mac_stls_lock);
   __darwin_pthread_setspecific(key, tcb);

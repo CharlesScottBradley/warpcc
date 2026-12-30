@@ -4,7 +4,7 @@
 long __ftl_tls_info[5] = {1, 1, 1, 64, 1};
 unsigned long __ftl_wjit_mod_id;
 void* __warpcc_jit_tls_get(unsigned long mod_id, const long* tls_info);
-char** __warpcc_jit_environ(void);
+char** __warpcc_jit_environ(void) { return 0; }
 void* __warpcc_jit_aligned_alloc(unsigned long al, unsigned long n);
 long __warpcc_jit_thread_spawn(unsigned long mod_id, void* arg, long stack) {
   (void)mod_id, (void)arg, (void)stack;

@@ -23,6 +23,7 @@ struct CodegenOptions {
     bool cxx = true;
     bool symbols = false;
     bool shared = false;
+    bool emit_jit_blob = false;
 };
 
 struct ExecutableState;
@@ -151,6 +152,7 @@ struct LinkImage {
     bool cxx = true;
     bool pie = false;
     bool shared = false;
+    bool emit_jit_blob = false;
     String install_name;
     Vec<String> rpaths;
     const char* input = nullptr;
@@ -201,7 +203,6 @@ struct StartFixups {
     [[nodiscard]] u32 image_align(u32 page = os_info.max_page) const { return max(page, align); }
 };
 StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
-inline bool emit_jit_blob_mode = false;
 inline int jit_blob_out_fd = -1;
 void write_jit_blob(const char* path, LinkImage& img, IR::Module& m);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);

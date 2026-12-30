@@ -1964,7 +1964,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (owns_rax(i)) m |= rax;
             if (m) {
                 scratch_points_.push_back({pos_[i->id], m});
-                u32 am = i->op != Op::Call ? m : (has_stack_args(i) || is_raw_ind_call(i)) ? rax | r11 : 0;
+                u32 am = i->op != Op::Call ? m : has_stack_args(i) ? rax | r11 : 0;
                 if (am) {
                     alloc_scratch_.push_back({pos_[i->id], exempt.first, am, exempt.second});
                 }
@@ -2106,7 +2106,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             usize start = 0;
             if (is_raw_ind_call(i)) {
                 if (!skip_[i->ops[0]->id] && intervals_[i->ops[0]->id].fixed_hint < 0)
-                    intervals_[i->ops[0]->id].fixed_hint = i8(RAX);
+                    intervals_[i->ops[0]->id].fixed_hint = i8(R10);
                 start = 1;
             }
             for (usize k = start; k < i->ops.size(); ++k) {
@@ -6872,7 +6872,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             int gi = 0, fi = 0;
             usize start = 0;
             if (is_raw_ind_call(c)) {
-                m |= RegMask{1} << RAX;
+                m |= RegMask{1} << R10;
                 start = 1;
             }
             for (usize k = start; k < c->ops.size(); ++k)
@@ -7948,7 +7948,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 int gi = 0, fi = 0;
                 usize arg_start = 0;
                 if (raw_ind) {
-                    moves.push_back({RAX, i->ops[0]});
+                    moves.push_back({R10, i->ops[0]});
                     arg_start = 1;
                 }
                 for (usize k = arg_start; k < i->ops.size(); ++k) {
@@ -7979,9 +7979,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 release_tmps();
                 leave_avx();
                 if (raw_ind) {
-                    // Guarded direct SysV indirect call via %rax (supports arbitrary register + stack args):
-                    // cmpq $0x10000, %rax; jb +4; callq *%rax; jmp +8; xor %eax,%eax; xor %edx,%edx; pxor %xmm0,%xmm0
-                    for (u8 b : {0x48, 0x3D, 0x00, 0x00, 0x01, 0x00, 0x72, 0x04, 0xFF, 0xD0,
+                    // Guarded direct SysV indirect call via %r10 (never collides with scratch1/R11 or scratch2/RAX;
+                    // sets %al = fp_reg_args for SysV variadic safety and supports arbitrary register + stack args):
+                    const u8 n_xmm = u8(fi > 8 ? 8 : fi);
+                    if (n_xmm == 0) {
+                        a_.byte(0x31), a_.byte(0xC0); // xor %eax, %eax
+                    } else {
+                        for (u8 b : {u8(0xB8), n_xmm, u8(0), u8(0), u8(0)}) a_.byte(b); // movl $n_xmm, %eax
+                    }
+                    // cmpq $0x10000, %r10; jb +5; callq *%r10; jmp +8; xor %eax,%eax; xor %edx,%edx; pxor %xmm0,%xmm0
+                    for (u8 b : {0x49, 0x81, 0xFA, 0x00, 0x00, 0x01, 0x00, 0x72, 0x05, 0x41, 0xFF, 0xD2,
                                  0xEB, 0x08, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0})
                         a_.byte(b);
                 } else if (!table.empty()) {
@@ -8412,11 +8419,15 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
                 }
                 return;
             }
-    if (f->is_runtime && f->name == "__ftl_fnptr_raw") {
-        for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x15, 0x49, 0x89, 0xFB, 0x48,
-                     0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x4D, 0x89,
-                     0xC8, 0x41, 0xFF, 0xE3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
-            out.a.byte(b);
+    if (f->is_runtime && f->name == "__ftl_shared_tls_dtor_addr") {
+        if (Function* dt = find_function(m, "__ftl_shared_tls_dtor")) {
+            // Pure-PIC native callback address: leaq 1(%rip), %rax; ret; jmp __ftl_shared_tls_dtor
+            for (u8 b : {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xE9, 0x00, 0x00, 0x00, 0x00})
+                out.a.byte(b);
+            out.calls.push_back({u32(out.a.here() - 4), dt});
+        } else {
+            for (u8 b : {0x31, 0xC0, 0xC3}) out.a.byte(b);
+        }
         return;
     }
     if (f->is_runtime && f->name == "__ftl_vdso_call") {
@@ -9406,6 +9417,7 @@ void Executable::write(const char* path) {
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
     img.link.shared = opts_.shared;
+    img.link.emit_jit_blob = opts_.emit_jit_blob;
     img.link.install_name = opts_.install_name;
     img.link.rpaths = opts_.rpaths;
     if (opts_.debug) {

@@ -247,44 +247,42 @@ void __ftl_thread_main(struct __ftl_thread* t) {
   __ftl_thread_exit(t->fn(t->arg));
 }
 #if !defined(__ftl_host_os__)
+int __linux_pthread_key_create(unsigned int* key, void* dtor);
+int __linux_pthread_key_delete(unsigned int key);
+void* __linux_pthread_getspecific(unsigned int key);
+int __linux_pthread_setspecific(unsigned int key, const void* val);
+
 [[ftl::hooks(rt_shared_tls_get = __ftl_shared_tls_get)]];
-struct __ftl_stls_entry {
-  unsigned long tp;
-  void* tcb;
-};
 struct __ftl_stls_alloc {
+  struct __ftl_stls_alloc* prev;
   struct __ftl_stls_alloc* next;
   char* map;
   long bytes;
 };
-static struct __ftl_stls_entry* __ftl_stls_tab;
-static unsigned long __ftl_stls_cap;
-static unsigned long __ftl_stls_used;
 static struct __ftl_stls_alloc* __ftl_stls_allocs;
+static unsigned int __ftl_stls_key;
+static int __ftl_stls_key_ready;
 static int __ftl_stls_lock = 0;
 
-static int __ftl_stls_grow(void) {
-  unsigned long ncap = __ftl_stls_cap ? __ftl_stls_cap * 2 : 1024;
-  long bytes = (long)((ncap * sizeof(struct __ftl_stls_entry) + 4095) & ~4095UL);
-  char* m = (char*)__builtin_syscall(__FTL_NR_mmap, 0, bytes, 3, 0x22, -1, 0);
-  if ((unsigned long)m > (unsigned long)-4096L) return 0;
-  struct __ftl_stls_entry* ntab = (struct __ftl_stls_entry*)m;
-  struct __ftl_stls_entry* otab = __ftl_stls_tab;
-  unsigned long ocap = __ftl_stls_cap;
-  for (unsigned long i = 0; i < ocap; ++i) {
-    if (!otab[i].tp) continue;
-    unsigned long mask = ncap - 1;
-    unsigned long idx = ((otab[i].tp >> 6) ^ (otab[i].tp >> 15)) & mask;
-    while (ntab[idx].tp) idx = (idx + 1) & mask;
-    ntab[idx] = otab[i];
-  }
-  __ftl_stls_tab = ntab;
-  __ftl_stls_cap = ncap;
-  if (otab) {
-    long obytes = (long)((ocap * sizeof(struct __ftl_stls_entry) + 4095) & ~4095UL);
-    __builtin_syscall(__FTL_NR_munmap, (long)otab, obytes);
-  }
-  return 1;
+__attribute__((noinline)) void __ftl_shared_tls_dtor(void* arg) {
+  if (!arg) return;
+  unsigned long cookie = (unsigned long)&__ftl_tls_info[0];
+  if (((unsigned long*)arg)[6] != cookie) return;
+  struct __ftl_stls_alloc* node = (struct __ftl_stls_alloc*)((void**)arg)[7];
+  if (!node) return;
+  while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
+  if (node->prev) node->prev->next = node->next;
+  else if (__ftl_stls_allocs == node) __ftl_stls_allocs = node->next;
+  if (node->next) node->next->prev = node->prev;
+  char* map = node->map;
+  long bytes = node->bytes;
+  __FTL_XCHG4(&__ftl_stls_lock, 0);
+  if (map && bytes > 0) __builtin_syscall(__FTL_NR_munmap, (long)map, bytes);
+}
+
+__attribute__((noinline)) void* __ftl_shared_tls_dtor_addr(void) {
+  if ((unsigned long)&__ftl_tls_info[0] == 1UL) __ftl_shared_tls_dtor(0);
+  return 0;
 }
 
 __attribute__((noinline)) void* __ftl_shared_tls_get(void) {
@@ -292,63 +290,48 @@ __attribute__((noinline)) void* __ftl_shared_tls_get(void) {
   if (!tp) return (void*)__ftl_tls_info[2];
   unsigned long cookie = (unsigned long)&__ftl_tls_info[0];
   if (((unsigned long*)tp)[0] == tp && ((unsigned long*)tp)[6] == cookie) return (void*)tp;
-  while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
-  if (!__ftl_stls_tab && !__ftl_stls_grow()) {
+  if (!__FTL_LOAD4(&__ftl_stls_key_ready)) {
+    while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
+    if (!__ftl_stls_key_ready) {
+      unsigned int nk = 0;
+      if (__linux_pthread_key_create(&nk, __ftl_shared_tls_dtor_addr()) == 0) {
+        __ftl_stls_key = nk;
+        __FTL_STORE4(&__ftl_stls_key_ready, 1);
+      }
+    }
     __FTL_XCHG4(&__ftl_stls_lock, 0);
-    return (void*)__ftl_tls_info[2];
+    if (!__FTL_LOAD4(&__ftl_stls_key_ready)) return (void*)__ftl_tls_info[2];
   }
-  unsigned long mask = __ftl_stls_cap - 1;
-  unsigned long idx = ((tp >> 6) ^ (tp >> 15)) & mask;
-  for (unsigned long probe = 0; probe < __ftl_stls_cap; ++probe) {
-    unsigned long s = (idx + probe) & mask;
-    unsigned long cur = __ftl_stls_tab[s].tp;
-    if (cur == tp) {
-      void* found = __ftl_stls_tab[s].tcb;
-      __FTL_XCHG4(&__ftl_stls_lock, 0);
-      return found;
-    }
-    if (cur == 0) {
-      if ((__ftl_stls_used + 1) * 2 >= __ftl_stls_cap) {
-        if (!__ftl_stls_grow()) {
-          __FTL_XCHG4(&__ftl_stls_lock, 0);
-          return (void*)__ftl_tls_info[2];
-        }
-        mask = __ftl_stls_cap - 1;
-        s = ((tp >> 6) ^ (tp >> 15)) & mask;
-        while (__ftl_stls_tab[s].tp) s = (s + 1) & mask;
-      }
-      long tls = __ftl_tls_info[1];
-      long align = __ftl_tls_info[3] > 64 ? __ftl_tls_info[3] : 64;
-      long init = __ftl_tls_info[4];
-      long hdr = (long)sizeof(struct __ftl_stls_alloc);
-      long bytes = (hdr + tls + 64 + align + 4095) & ~4095L;
-      char* map = (char*)__builtin_syscall(__FTL_NR_mmap, 0, bytes, 3, 0x22, -1, 0);
-      if ((unsigned long)map > (unsigned long)-4096L) {
-        __FTL_XCHG4(&__ftl_stls_lock, 0);
-        return (void*)__ftl_tls_info[2];
-      }
-      char* tcb = (char*)(((unsigned long)(map + hdr + tls) + (unsigned long)(align - 1)) & ~(unsigned long)(align - 1));
-      *(char**)tcb = tcb;
-      ((unsigned long*)tcb)[6] = cookie;
-      if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
-      if (init > 0) {
-        void* memcpy(void* d, const void* src, unsigned long n);
-        memcpy(tcb - init, (char*)__ftl_tls_info[0] + (tls - init), (unsigned long)init);
-      }
-      struct __ftl_stls_alloc* node = (struct __ftl_stls_alloc*)map;
-      node->map = map;
-      node->bytes = bytes;
-      node->next = __ftl_stls_allocs;
-      __ftl_stls_allocs = node;
-      __ftl_stls_tab[s].tcb = tcb;
-      __ftl_stls_tab[s].tp = tp;
-      __ftl_stls_used++;
-      __FTL_XCHG4(&__ftl_stls_lock, 0);
-      return tcb;
-    }
+  unsigned int key = __ftl_stls_key;
+  void* found = __linux_pthread_getspecific(key);
+  if (found) return found;
+  long tls = __ftl_tls_info[1];
+  long align = __ftl_tls_info[3] > 64 ? __ftl_tls_info[3] : 64;
+  long init = __ftl_tls_info[4];
+  long hdr = (long)sizeof(struct __ftl_stls_alloc);
+  long bytes = (hdr + tls + 64 + align + 4095) & ~4095L;
+  char* map = (char*)__builtin_syscall(__FTL_NR_mmap, 0, bytes, 3, 0x22, -1, 0);
+  if ((unsigned long)map > (unsigned long)-4096L) return (void*)__ftl_tls_info[2];
+  char* tcb = (char*)(((unsigned long)(map + hdr + tls) + (unsigned long)(align - 1)) & ~(unsigned long)(align - 1));
+  *(char**)tcb = tcb;
+  ((unsigned long*)tcb)[6] = cookie;
+  if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
+  if (init > 0) {
+    void* memcpy(void* d, const void* src, unsigned long n);
+    memcpy(tcb - init, (char*)__ftl_tls_info[0] + (tls - init), (unsigned long)init);
   }
+  struct __ftl_stls_alloc* node = (struct __ftl_stls_alloc*)map;
+  node->prev = 0;
+  node->map = map;
+  node->bytes = bytes;
+  ((void**)tcb)[7] = (void*)node;
+  while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
+  node->next = __ftl_stls_allocs;
+  if (__ftl_stls_allocs) __ftl_stls_allocs->prev = node;
+  __ftl_stls_allocs = node;
   __FTL_XCHG4(&__ftl_stls_lock, 0);
-  return (void*)__ftl_tls_info[2];
+  __linux_pthread_setspecific(key, tcb);
+  return tcb;
 }
 
 void __ftl_shared_fini(void) {
@@ -359,23 +342,19 @@ void __ftl_shared_fini(void) {
   if (__ftl_atexit_hook) __ftl_atexit_hook();
   if (__ftl_fflush_hook) __ftl_fflush_hook();
   if (!__ftl_wjit_mod_id) {
+    if (__FTL_LOAD4(&__ftl_stls_key_ready)) {
+      unsigned int key = __ftl_stls_key;
+      __FTL_STORE4(&__ftl_stls_key_ready, 0);
+      __linux_pthread_key_delete(key);
+    }
     while (__FTL_CAS4(&__ftl_stls_lock, 0, 1) != 0) __builtin_ftl_asm(5);
     struct __ftl_stls_alloc* p = __ftl_stls_allocs;
     __ftl_stls_allocs = 0;
-    struct __ftl_stls_entry* tab = __ftl_stls_tab;
-    unsigned long cap = __ftl_stls_cap;
-    __ftl_stls_tab = 0;
-    __ftl_stls_cap = 0;
-    __ftl_stls_used = 0;
     __FTL_XCHG4(&__ftl_stls_lock, 0);
     while (p) {
       struct __ftl_stls_alloc* nx = p->next;
       __builtin_syscall(__FTL_NR_munmap, (long)p->map, p->bytes);
       p = nx;
-    }
-    if (tab && cap) {
-      long bytes = (long)((cap * sizeof(struct __ftl_stls_entry) + 4095) & ~4095UL);
-      __builtin_syscall(__FTL_NR_munmap, (long)tab, bytes);
     }
   }
 }

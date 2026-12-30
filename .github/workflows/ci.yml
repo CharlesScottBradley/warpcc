@@ -63,7 +63,7 @@ jobs:
             make -j"${NPROC}" all
           fi
 
-      - name: Run full compiler, shared-library, OpenMP, and v0.3.2 regression suite
+      - name: Run full compiler, shared-library, OpenMP, and regression suite
         shell: bash
         run: |
           set -euo pipefail

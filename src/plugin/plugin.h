@@ -174,6 +174,7 @@ struct Field {
     u8 bit_width = 0;
     u8 bit_offset = 0;
     bool in_union = false;
+    bool init_may_call = false;
 };
 struct Param {
     StringView name;
@@ -191,6 +192,11 @@ struct CallSite {
     Vec<const Type*> args;
     Pos pos;
 };
+struct SafetyEvent {
+    enum class Kind : u8 { InlineAsm, IndirectCall, IntToPtrCast, FuncPtrCast };
+    Kind kind = Kind::InlineAsm;
+    Pos pos;
+};
 struct Decl {
     enum class Kind : u8 { Namespace, Class, Enum, Function, Variable, Alias };
     StringView name;
@@ -205,6 +211,7 @@ struct Decl {
     Vec<Enumerator> enumerators;
     Vec<Param> params;
     Vec<CallSite> calls;
+    Vec<SafetyEvent> safety_events;
     Kind kind = Kind::Namespace;
     bool is_union = false, is_struct = false;
     bool is_scoped = false;
@@ -212,6 +219,7 @@ struct Decl {
     bool is_method = false, is_ctor = false, is_dtor = false, is_virtual = false, is_const_method = false;
     bool has_body = false;
     bool is_internal = false;
+    bool is_init_attr = false;
     const Attr* attr(StringView ns, StringView name) const {
         for (const Attr& a : attrs)
             if (a.ns == ns && a.name == name) return &a;

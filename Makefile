@@ -1,8 +1,8 @@
 # MIT License, see LICENSE
 # Copyright (c) 2026 Charles Scott Bradley
-# Unified C++23 build & verification Makefile for warpcc (MIT fork of rysana-os/ftlc 0.5.5).
+# Unified C++23 build & verification Makefile for warpcc (independent MIT fork of rysana-os/ftlc).
 
-FTLC_BASE_TAG ?= 0.5.5
+FTLC_BASE_TAG ?= $(shell sed -n 's/.*ftlc_public_version = "\([^"]*\)".*/\1/p' src/version.h)
 HOST_OS       := $(shell uname -s)
 HOST_ARCH     := $(shell uname -m)
 
@@ -99,9 +99,24 @@ bootstrap:
 			echo "Using PATH warpcc as $(BOOTSTRAP)"; \
 		else \
 			URL="https://github.com/rysana-os/ftlc/releases/download/$(FTLC_BASE_TAG)/ftlc-$(HOST_TARGET)"; \
+			SUMS_URL="https://github.com/rysana-os/ftlc/releases/download/$(FTLC_BASE_TAG)/checksums.txt"; \
 			echo "Downloading official FTLC $(FTLC_BASE_TAG) bootstrap -> $(BOOTSTRAP) ($$URL)"; \
-			curl -fsSL "$$URL" -o "$(BOOTSTRAP)"; \
-			chmod +x "$(BOOTSTRAP)"; \
+			TMPD="$$(mktemp -d)"; \
+			trap 'rm -rf "$$TMPD"' EXIT; \
+			curl -fsSL "$$SUMS_URL" -o "$$TMPD/checksums.txt"; \
+			curl -fsSL "$$URL" -o "$$TMPD/ftlc-$(HOST_TARGET)"; \
+			EXP="$$(awk '{sub(/^[*]/, "", $$2); sub(/^\.\//, "", $$2); if ($$2 == "ftlc-$(HOST_TARGET)") print $$1}' "$$TMPD/checksums.txt")"; \
+			if command -v sha256sum >/dev/null 2>&1; then \
+				GOT="$$(sha256sum "$$TMPD/ftlc-$(HOST_TARGET)" | awk '{print $$1}')"; \
+			else \
+				GOT="$$(shasum -a 256 "$$TMPD/ftlc-$(HOST_TARGET)" | awk '{print $$1}')"; \
+			fi; \
+			if [ -z "$$EXP" ] || [ "$$EXP" != "$$GOT" ]; then \
+				echo "ERROR: SHA-256 mismatch for ftlc-$(HOST_TARGET): expected=$$EXP got=$$GOT" >&2; \
+				exit 1; \
+			fi; \
+			install -m 755 "$$TMPD/ftlc-$(HOST_TARGET)" "$(BOOTSTRAP)"; \
+			rm -rf "$$TMPD"; \
 		fi; \
 	fi
 
@@ -121,6 +136,9 @@ macos: host
 	./build/cross-a64-macos $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_MACOS -Isrc -Ibuild/gen/a64-macos src/unity.cpp -o build/a64-macos/warpcc
 endif
 
+ifeq ($(HOST_TARGET),a64-linux)
+linux-a64: host
+else
 linux-a64: host
 	@mkdir -p build/gen/a64-linux build/a64-linux
 	./build/mkembed src build/gen/a64-linux a64-linux
@@ -128,7 +146,11 @@ linux-a64: host
 	./build/mkimage-a64-linux build/gen/a64-linux/libimage.bin build/gen/a64-linux/libimage_embed.cpp
 	./build/warpcc $(FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_A64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/a64-linux src/unity.cpp -o build/cross-a64-linux
 	./build/cross-a64-linux $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char -Isrc -Ibuild/gen/a64-linux src/unity.cpp -o build/a64-linux/warpcc
+endif
 
+ifeq ($(HOST_TARGET),x64-linux)
+linux-x64: host
+else
 linux-x64: host
 	@mkdir -p build/gen/x64-linux build/x64-linux
 	./build/mkembed src build/gen/x64-linux x64-linux
@@ -136,6 +158,7 @@ linux-x64: host
 	./build/mkimage-x64-linux build/gen/x64-linux/libimage.bin build/gen/x64-linux/libimage_embed.cpp
 	./build/warpcc $(FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/unity.cpp -o build/cross-x64-linux
 	./build/cross-x64-linux $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/unity.cpp -o build/x64-linux/warpcc
+endif
 
 test-libjit: host libjit
 	$(HOST_CXX) -std=c++23 -O2 -Wall -Wextra -Werror -Iinclude -Isrc tests_warpcc/test_libwarpcc_jit.cpp -Lbuild -lwarpcc $(LIBJIT_RPATH) -pthread -o build/test_libwarpcc_jit

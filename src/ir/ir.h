@@ -873,7 +873,6 @@ struct Module {
     Vec<bool> string_used;
     Function* main = nullptr;
     Function* global_init = nullptr;
-    String install_name;
     i64 exc_flag = -1;
     bool shared = false;
     bool lazy_guards = false;

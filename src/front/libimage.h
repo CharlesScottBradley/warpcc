@@ -14,6 +14,7 @@ struct LibraryLoad {
         const u8* filter_end = nullptr;
         u32 str_base = 0, lazy_base = 0, nstr = 0, nlazy = 0;
         u32 body = 0;
+        u32 dir_idx = 0;
         u8 kind = 0;
         bool c_shared = false;
     };
@@ -64,6 +65,7 @@ struct PreloadedLibraryImage {
     bool cxx = false;
     bool strict = false;
     bool x87 = false;
+    bool trusted = false;
     bool ready = false;
     u32 nsym = 0;
     u32 nbody = 0;
@@ -81,7 +83,7 @@ struct PreloadedLibraryImage {
     LexResult lx;
     LibraryLoad load;
 };
-bool preload_library_image_base(const void* data, usize size, bool cxx, PreloadedLibraryImage& out);
+bool preload_library_image_base(const void* data, usize size, bool cxx, PreloadedLibraryImage& out, bool trusted = false);
 bool use_preloaded_library_image(
     PreloadedLibraryImage& base, bool cxx, bool strict, const Vec<StringView>& headers, bool all_sections,
     LexResult& lx, LibraryLoad& load

@@ -2873,10 +2873,13 @@ struct Preprocessor {
                     }
                 }
                 if (!at_line_end()) ++i;
-                String path = program_files->find(program_files->resolver, cur_file, name, angle);
+                bool found = false;
                 struct stat st;
-                if (!path.empty()) Track::probe(path);
-                bool found = !path.empty() && stat(path.c_str(), &st) == 0;
+                if (lex_options.allow_host_includes) {
+                    String path = program_files->find(program_files->resolver, cur_file, name, angle);
+                    if (!path.empty()) Track::probe(path);
+                    found = !path.empty() && stat(path.c_str(), &st) == 0;
+                }
                 Token v = t;
                 v.kind = Tok::IntLit;
                 v.ival = !found || unsupported ? 0 : st.st_size == 0 || zero_limit ? 2 : 1;
@@ -3046,6 +3049,7 @@ struct Preprocessor {
     }
     void embed(SrcLoc loc) {
         end_trial();
+        if (!lex_options.allow_host_includes) fatal(loc, "#embed is disabled under --no-host-includes");
         if (in_args) fatal(loc, "#embed among a macro's arguments is not supported by FTLC yet");
         if (at_line_end()
             || (in[i].kind != Tok::StrLit && !(program_files && (in[i].kind == Tok::Lt || in[i].kind == Tok::Ident))))
@@ -3523,8 +3527,12 @@ struct Preprocessor {
                     if (tk.kind == Tok::StrLit) {
                         text += '"';
                         for (char ch : lx.strings[tk.str]) {
-                            if (ch == '\\' || ch == '"') text += '\\';
-                            text += ch;
+                            if (ch == '\n') text += "\\n";
+                            else if (ch == '\r') text += "\\r";
+                            else {
+                                if (ch == '\\' || ch == '"') text += '\\';
+                                text += ch;
+                            }
                         }
                         text += '"';
                     } else {

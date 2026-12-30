@@ -57,10 +57,12 @@ jobs:
 
       - name: Determine release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -93,6 +95,12 @@ jobs:
           /tmp/warpcc_s2/warpcc ${FLAGS} src/unity.cpp -o /tmp/warpcc_s3/warpcc
           cmp /tmp/warpcc_s2/warpcc /tmp/warpcc_s3/warpcc
           rm -rf /tmp/warpcc_s2 /tmp/warpcc_s3
+
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "=== Linux ELF symbol version audit (build/libwarpcc.so) ==="
+            readelf -sW --version-info build/libwarpcc.so | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -u
+            ldd build/libwarpcc.so
+          fi
 
       - name: Package self-contained release archive
         shell: bash
@@ -135,10 +143,12 @@ jobs:
 
       - name: Determine release tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -169,12 +179,15 @@ jobs:
           TAG="${REL_TAG}"
           NOTES_FILE="/tmp/release_notes.md"
           python3 - "$TAG" "$NOTES_FILE" <<'PY'
-          import sys, textwrap
+          import re, sys, textwrap
           tag, out = sys.argv[1], sys.argv[2]
+          ver_src = open("src/version.h", encoding="utf-8").read()
+          m = re.search(r'ftlc_public_version\s*=\s*"([^"]+)"', ver_src)
+          ftlc_ver = m.group(1) if m else "0.5.6"
           body = textwrap.dedent(f"""\
               # warpcc {tag}
 
-              Independent MIT-licensed fork of Rysana's FTLC (`0.5.5`) adding the `libwarpcc` in-process W^X C23/C++23 JIT library, pure-PIC shared libraries (`-shared` / `-dynamiclib`), `-rdynamic` executable symbol exports, external dynamic linking (`-l` / `-framework`), native OpenMP 4.5 (`-fopenmp`), and 10 built-in compile-time plugins.
+              Independent MIT-licensed fork of Rysana's FTLC (`{ftlc_ver}`) adding the `libwarpcc` in-process W^X C23/C++23 JIT library, pure-PIC shared libraries (`-shared` / `-dynamiclib`), `-rdynamic` executable symbol exports, external dynamic linking (`-l` / `-framework`), native OpenMP 4.5 (`-fopenmp`), and 10 built-in compile-time plugins.
 
               ## Prebuilt Archives
               - `warpcc-{tag}-darwin-arm64.tar.gz` (Apple Silicon macOS)

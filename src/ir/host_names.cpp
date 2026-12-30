@@ -11,13 +11,19 @@ static Function* host_wrapper(Function* f) {
     w->name = "__ftl_export." + f->name;
     w->params = f->params, w->ret_ty = f->ret_ty, w->ret_bool = f->ret_bool;
     IRBuilder b(*w, w->new_block());
-    Vec<Inst*> call_args;
+    Vec<Inst*> raw_args;
+    raw_args.reserve(f->params.size());
     for (usize k = 0; k < f->params.size(); ++k) {
-        bool narrow = arch_info.arch == Arch::A64
-            && f->params[k] == Ty::I32;
+        bool narrow = arch_info.arch == Arch::A64 && f->params[k] == Ty::I32;
         Inst* arg = b.make(Op::Arg, narrow ? w->params[k] = Ty::I64 : f->params[k]);
         arg->imm = i64(k);
-        call_args.push_back(narrow ? b.make(Op::Trunc, Ty::I32, {arg}) : arg);
+        raw_args.push_back(arg);
+    }
+    Vec<Inst*> call_args;
+    call_args.reserve(f->params.size());
+    for (usize k = 0; k < f->params.size(); ++k) {
+        bool narrow = arch_info.arch == Arch::A64 && f->params[k] == Ty::I32;
+        call_args.push_back(narrow ? b.make(Op::Trunc, Ty::I32, {raw_args[k]}) : raw_args[k]);
     }
     Inst* call = b.make(Op::Call, f->ret_ty);
     call->callee = f;

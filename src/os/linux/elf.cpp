@@ -226,7 +226,7 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 #if !defined(FTL_OS_WINDOWS)
-    if (emit_jit_blob_mode) { write_jit_blob(path, img, m); return; }
+    if (img.emit_jit_blob) { write_jit_blob(path, img, m); return; }
     bool has_host_imp = !m.host_imports.empty()
         || any_of(img.relocs, [](const Reloc& r) {
                return (r.kind == RelocKind::A64Call26 || r.kind == RelocKind::CallRel32) && r.func

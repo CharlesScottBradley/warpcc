@@ -310,6 +310,8 @@ inline void verify_warpdb_udfs(const Program& prog, const Module& mod) {
                         continue;
                     }
                     if (udf_detail::is_pure_decl_only_callee(callee->name)) continue;
+                    if (callee->is_runtime && (callee->name == "__ftl_opaque" || callee->name == "__ftl_force_eval"
+                        || callee->name == "__ftl_fma_check")) continue;
                     if (udf_detail::in_udf_user_ns(callee->name)) {
                         report_err("dynamic global initializer calling '" + callee->name
                                    + "' is forbidden when [[warpdb::udf]] is active");

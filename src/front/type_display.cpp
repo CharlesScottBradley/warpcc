@@ -548,6 +548,7 @@ String Parser::display_struct_text(const Type* t) {
         if (n == "__ftl_contig_iter" && parts.size() == 1 && targs[0] && targs[0]->ty)
             return contig_iter_name(Types::display(Types::unqual(targs[0]->ty)),
                                     Types::obj_cv(targs[0]->ty) & Type::cv_const);
+        if (n == "__ftl_owning_ops" && parts.size() >= 2) return parts[1];
         if (n == "__ftl_vec_members" && parts.size() == 1) return "std::vector<" + parts[0] + ">";
         if (n == "__ftl_str_members" && parts.size() == 1 && parts[0] == "char") return "std::string";
     }

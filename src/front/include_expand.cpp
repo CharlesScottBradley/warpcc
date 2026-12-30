@@ -273,7 +273,10 @@ struct IncludeFiles {
         auto it = sizes.find(p);
         return it == sizes.end() ? 0 : it->second;
     }
-    bool exists(const String& p) { return !id_of(p).empty(); }
+    bool exists(const String& p) {
+        if (!allow_host_includes) return false;
+        return !id_of(p).empty();
+    }
     String identity(const String& p) {
         if (Ftl::Track::on()) return canonical(p);
         const String& id = id_of(p);

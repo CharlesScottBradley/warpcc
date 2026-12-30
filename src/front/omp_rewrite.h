@@ -1353,7 +1353,7 @@ struct Rewriter {
 
 inline void rewrite_tokens(LexResult& lx, usize base) {
     if (base >= lx.tokens.size()) return;
-    static const u32 sym_pragma = interner().intern("_Pragma");
+    const u32 sym_pragma = interner().intern("_Pragma");
     bool any = false;
     for (usize k = base; k + 3 < lx.tokens.size(); ++k) {
         const Token& t = lx.tokens[k];

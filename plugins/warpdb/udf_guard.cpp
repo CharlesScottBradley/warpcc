@@ -76,7 +76,18 @@ bool is_explicitly_forbidden(StringView raw) {
     return false;
 }
 
-bool is_allowlisted_external(StringView raw) {
+bool is_safe_operator_arg(const Type* t, int depth = 0) {
+    if (!t || depth > 8) return true;
+    if (t->kind == Type::Kind::Reference || t->kind == Type::Kind::Pointer || t->kind == Type::Kind::Array)
+        return is_safe_operator_arg(t->base, depth + 1);
+    if (t->kind != Type::Kind::Class) return true;
+    StringView q = strip_prefix(t->qualified, "::");
+    if (q.empty()) q = strip_prefix(t->name, "::");
+    return q.starts_with("std::") || q == "GSView" || q == "DiskGS"
+        || q.starts_with("GSView::") || q.starts_with("DiskGS::");
+}
+
+bool is_allowlisted_external(StringView raw, const Vec<const Type*>& args = {}) {
     StringView s = strip_prefix(raw, "::");
     if (s.empty()) return false;
     if (is_explicitly_forbidden(s)) return false;
@@ -97,13 +108,14 @@ bool is_allowlisted_external(StringView raw) {
         || starts_safe_type("GSView::") || starts_safe_type("DiskGS::"))
         return true;
 
-    // Read-only std::string inspection methods.
+    // Read-only std::string inspection methods (excludes allocating mutators such as substr).
     if (s.starts_with("std::string::") || s.starts_with("std::basic_string<")) {
         StringView m = unqualified_tail(s);
         static constexpr StringView kStrOk[] = {
-            "size", "length", "empty", "data", "c_str", "substr", "find", "rfind",
+            "size", "length", "empty", "data", "c_str", "find", "rfind",
             "find_first_of", "find_last_of", "starts_with", "ends_with", "contains",
             "compare", "front", "back", "at", "begin", "end", "cbegin", "cend",
+            "rbegin", "rend", "crbegin", "crend",
             "operator[]", "operator==", "operator!=", "operator<", "operator<=", "operator>", "operator>="
         };
         for (StringView k : kStrOk)
@@ -111,20 +123,41 @@ bool is_allowlisted_external(StringView raw) {
         return false;
     }
 
-    // Pure arithmetic/comparison/indexing operators (excluding new/delete and stream << / >>).
-    StringView tail = unqualified_tail(s);
-    if (tail.starts_with("operator")) {
+    // Pure arithmetic/comparison/indexing operators scoped to std::, WarpDB views, or FTLC stdlib iterators.
+    usize op_pos = s.find("::operator");
+    StringView owner = (op_pos != StringView::npos) ? s.substr(0, op_pos) : StringView{};
+    StringView op_tail = (op_pos != StringView::npos) ? s.substr(op_pos + 2)
+                                                      : (s.starts_with("operator") ? s : StringView{});
+    if (!op_tail.empty()) {
+        bool safe_owner = owner == "std" || owner.starts_with("std::")
+            || owner == "GSView" || owner == "DiskGS";
+        if (!safe_owner && owner.empty()) {
+            bool all_safe_args = !args.empty();
+            for (const Type* at : args) {
+                if (!is_safe_operator_arg(at)) {
+                    all_safe_args = false;
+                    break;
+                }
+            }
+            safe_owner = all_safe_args || (op_tail.find("__ftl_") != StringView::npos);
+        }
+        if (!safe_owner) return false;
+        if ((op_tail.starts_with("operator<<") && op_tail != "operator<<=")
+            || (op_tail.starts_with("operator>>") && op_tail != "operator>>="))
+            return false;
         static constexpr StringView kOps[] = {
+            "operator<=>", "operator<<=", "operator>>=",
+            "operator+=", "operator-=", "operator*=", "operator/=", "operator%=",
+            "operator&=", "operator|=", "operator^=",
+            "operator==", "operator!=", "operator<=", "operator>=", "operator&&", "operator||",
+            "operator++", "operator--", "operator[]", "operator->", "operator bool",
             "operator+", "operator-", "operator*", "operator/", "operator%",
             "operator&", "operator|", "operator^", "operator~",
-            "operator==", "operator!=", "operator<", "operator<=", "operator>", "operator>=",
-            "operator<=>", "operator&&", "operator||", "operator!",
-            "operator+=", "operator-=", "operator*=", "operator/=", "operator%=",
-            "operator&=", "operator|=", "operator^=", "operator<<=", "operator>>=",
-            "operator++", "operator--", "operator[]", "operator bool", "operator="
+            "operator<", "operator>", "operator!", "operator="
         };
-        for (StringView op : kOps)
-            if (tail == op) return true;
+        for (StringView op : kOps) {
+            if (op_tail == op || (op_tail.starts_with(op) && op_tail[op.size()] == '<')) return true;
+        }
         return false;
     }
 
@@ -236,7 +269,7 @@ void check_udf_program(const Program& prog, Diags& diags) {
             }
         }
         for (const Ftl::Plugin::Field& fld : cls->fields) {
-            if (!fld.init.empty() && fld.init.find('(') != String::npos) {
+            if (fld.init_may_call) {
                 diags.error(fld.pos, "call expression in default member initializer '" + String(fld.name)
                                          + "' is forbidden inside [[warpdb::udf]]");
             }
@@ -271,16 +304,8 @@ void check_udf_program(const Program& prog, Diags& diags) {
     // 2. Reject [[gnu::constructor]] / [[gnu::destructor]] init-priority escapes anywhere in the TU.
     for (const Decl* d : prog.decls) {
         if (d->is(Decl::Kind::Function)) {
-            bool has_init_attr = d->attr("gnu", "constructor") || d->attr("gnu", "destructor")
+            bool has_init_attr = d->is_init_attr || d->attr("gnu", "constructor") || d->attr("gnu", "destructor")
                 || d->attr("", "constructor") || d->attr("", "destructor");
-            if (!has_init_attr && d->pos) {
-                String ln = Ftl::Plugin::source_line(d->pos);
-                if (ln.find("gnu::constructor") != String::npos || ln.find("gnu::destructor") != String::npos
-                    || ln.find("constructor)") != String::npos || ln.find("destructor)") != String::npos
-                    || ln.find("__constructor__") != String::npos || ln.find("__destructor__") != String::npos) {
-                    has_init_attr = true;
-                }
-            }
             if (has_init_attr) {
                 diags.error(d->pos, "constructor/destructor attribute on '" + d->qualified
                                         + "' is forbidden when [[warpdb::udf]] is active");
@@ -320,25 +345,27 @@ void check_udf_program(const Program& prog, Diags& diags) {
             }
         }
 
+        // Audit typed parser safety events (inline asm, indirect/PMF calls, unsafe pointer casts).
+        for (const Ftl::Plugin::SafetyEvent& ev : fn->safety_events) {
+            switch (ev.kind) {
+                case Ftl::Plugin::SafetyEvent::Kind::InlineAsm:
+                    diags.error(ev.pos, "inline assembly is forbidden inside [[warpdb::udf]]");
+                    break;
+                case Ftl::Plugin::SafetyEvent::Kind::IndirectCall:
+                    diags.error(ev.pos, "indirect function-pointer calls are forbidden inside [[warpdb::udf]]");
+                    break;
+                case Ftl::Plugin::SafetyEvent::Kind::IntToPtrCast:
+                    diags.error(ev.pos, "integer-to-pointer casts are forbidden inside [[warpdb::udf]]");
+                    break;
+                case Ftl::Plugin::SafetyEvent::Kind::FuncPtrCast:
+                    diags.error(ev.pos, "function-pointer casts are forbidden inside [[warpdb::udf]]");
+                    break;
+            }
+        }
+
         // Audit every resolved and unresolved call site in the AST.
         for (const CallSite& cs : fn->calls) {
             for (const Type* at : cs.args) audit_type_classes(audit_type_classes, at, 0);
-            if (cs.name == "__warpcc_inline_asm") {
-                diags.error(cs.pos, "inline assembly is forbidden inside [[warpdb::udf]]");
-                continue;
-            }
-            if (cs.name == "__warpcc_indirect_call") {
-                diags.error(cs.pos, "indirect function-pointer calls are forbidden inside [[warpdb::udf]]");
-                continue;
-            }
-            if (cs.name == "__warpcc_int_to_ptr_cast") {
-                diags.error(cs.pos, "integer-to-pointer casts are forbidden inside [[warpdb::udf]]");
-                continue;
-            }
-            if (cs.name == "__warpcc_funcptr_cast") {
-                diags.error(cs.pos, "function-pointer casts are forbidden inside [[warpdb::udf]]");
-                continue;
-            }
 
             if (is_explicitly_forbidden(cs.name)) {
                 diags.error(cs.pos, "call to forbidden function '" + cs.name
@@ -355,7 +382,8 @@ void check_udf_program(const Program& prog, Diags& diags) {
                     continue;
                 }
                 // External declaration (no body in TU): must satisfy strict allowlist.
-                if (is_allowlisted_external(cs.callee->qualified) || is_allowlisted_external(cs.name))
+                if (is_allowlisted_external(cs.callee->qualified, cs.args)
+                    || is_allowlisted_external(cs.name, cs.args))
                     continue;
                 diags.error(cs.pos, "external call to '" + cs.name
                                         + "' is not allowlisted inside [[warpdb::udf]]");
@@ -379,7 +407,7 @@ void check_udf_program(const Program& prog, Diags& diags) {
                 if (any_body) continue;
             }
 
-            if (is_allowlisted_external(cs.name)) continue;
+            if (is_allowlisted_external(cs.name, cs.args)) continue;
 
             diags.error(cs.pos, "call to '" + cs.name
                                     + "' is not allowlisted inside [[warpdb::udf]]");

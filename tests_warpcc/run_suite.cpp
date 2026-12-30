@@ -187,7 +187,9 @@ int main(int argc, char** argv) {
     steps.push_back({"run_a64_regfreq_fma_on",
                      "./tests_warpcc/test_a64_regfreq_fma_on"});
 
-    // --- Piece 8: Wave 4B Hardening (Dynlink, OpenMP 4.5, warpdb_schema / wsql) ---
+    // --- Piece 8: Wave 4B Hardening (Dynlink, OpenMP 4.5, warpdb_schema / wsql) & v0.3.3 Regressions ---
+    steps.push_back({"run_v0_3_3_regressions",
+                     "python3 tests_warpcc/test_v0_3_3_regressions.py " + cc});
     if (macos) {
         steps.push_back({"build_wave4b_regression",
                          cc + " -std=c++23 -O3 tests_warpcc/test_wave4_dynlink_omp_wsql.cpp -o tests_warpcc/test_wave4_dynlink_omp_wsql"});

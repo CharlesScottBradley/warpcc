@@ -76,53 +76,8 @@ inline void set_cloexec(int fd) {
     if (fl >= 0) ::fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
-inline bool is_safe_macro_ident(StringView s) {
-    if (s.empty()) return false;
-    auto ok0 = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
-    auto ok = [&](char c) { return ok0(c) || (c >= '0' && c <= '9'); };
-    if (!ok0(s[0])) return false;
-    for (usize i = 1; i < s.size(); ++i) if (!ok(s[i])) return false;
-    return true;
-}
-
-// Strictly allowlist flags accepted by --jit-server so callers cannot smuggle
-// filesystem outputs (-MD/-MF/-o), host includes (-I/-include), or response files (@file).
 inline bool is_allowed_jit_flag(StringView a) {
-    if (a.empty() || a[0] != '-') return false;
-    if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os"
-        || a == "-fno-exceptions" || a == "-fexceptions"
-        || a == "-ffast-math" || a == "-fno-fast-math"
-        || a == "-fno-math-errno" || a == "-fmath-errno"
-        || a == "-fwrapv" || a == "-fno-wrapv"
-        || a == "-fno-strict-aliasing" || a == "-fstrict-aliasing"
-        || a == "-fstack-protector" || a == "-fstack-protector-strong"
-        || a == "-fstack-protector-all" || a == "-fno-stack-protector"
-        || a == "-fhardened" || a == "-fopenmp"
-        || a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer"
-        || a == "-fstrict-std" || a == "-fsigned-char" || a == "-funsigned-char"
-        || a == "-w" || a == "-Wall" || a == "-Wextra" || a == "-Werror"
-        || a == "--no-plugins" || a == "--no-host-includes")
-        return true;
-    if (a.starts_with("-std=") || a.starts_with("-march=") || a.starts_with("-mcpu=")
-        || a.starts_with("-ffp-contract=") || a.starts_with("-mprefer-vector-width=")
-        || a.starts_with("-W") || a.starts_with("-Wno-") || a.starts_with("-Werror=")) {
-        for (char c : a) {
-            if (c == '/' || c == '\\' || c == ' ' || c == '\t' || c == '\n' || c == '\r') return false;
-        }
-        return true;
-    }
-    if (a.starts_with("-D") && a.size() > 2) {
-        StringView rest = a.substr(2);
-        usize eq = rest.find('=');
-        StringView name = eq == StringView::npos ? rest : rest.substr(0, eq);
-        if (!is_safe_macro_ident(name)) return false;
-        for (char c : rest) if (c == '\n' || c == '\r') return false;
-        return true;
-    }
-    if (a.starts_with("-U") && a.size() > 2) {
-        return is_safe_macro_ident(a.substr(2));
-    }
-    return false;
+    return warpcc_wjit::is_allowed_jit_flag(std::string_view(a.data(), a.size()));
 }
 
 struct StandbyChild {

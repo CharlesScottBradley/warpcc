@@ -1,14 +1,14 @@
 # warpcc
 
-An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.5`) adding `libwarpcc` v0.3 zero-disk in-process W^X JIT compilation (`WJIT0002` + preloaded standby `--jit-server` + pure C23 mode), pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` capability gate with IR verification and `warpdb_schema`), and multi-slot large-allocation caching.
+An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.6`) adding `libwarpcc` v0.3 zero-disk in-process W^X JIT compilation (`WJIT0002` + preloaded standby `--jit-server` + pure C23 mode), pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` capability gate with IR verification and `warpdb_schema`), and multi-slot large-allocation caching.
 
 > **Trademark and License Notice:** `warpcc` is an independent, modified fork of FTLC (`MIT License`, Copyright (c) 2026 Rysana, Inc.). Per Rysana's trademark policy, this modified distribution uses the distinct name `warpcc`. All upstream MIT and third-party notices in [LICENSE](LICENSE) are preserved intact, and all new modular C++23 subsystems are released under the same MIT License (`Copyright (c) 2026 Charles Scott Bradley`).
 
 ---
 
-## Upstream `0.5.5` Alignment
+## Upstream `0.5.6` Alignment
 
-`warpcc v0.3.0` merges upstream `rysana-os/ftlc 0.5.5` (`04df8fc`), bringing in guaranteed `[[clang::musttail]]` / `[[gnu::musttail]]` tail-call lowering with `-Wmusttail` diagnostics, tighter `mem2reg` value-range narrowing, unaligned-safe SIMD intrinsics, `[[likely]]`/`[[unlikely]]` on `case` labels, native ARM64 NEON auto-vectorization and GNU vector lowering (`sema_neon.h`), and expanded Linux library coverage. Earlier custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) remain dropped in favor of upstream codegen, keeping `warpcc` diffs small and cleanly isolated for future upstream merges.
+`warpcc v0.3.3` merges upstream `rysana-os/ftlc 0.5.6` (`8258589`), adopting overloaded `std::string` and `std::vector` member lookup with class iterators, `std::reverse_iterator` `rbegin()` across containers, stricter non-template `static_assert` checking, `mem2reg` `live_in` pruning, `eager_select` lowering, shorter x86-64 ModRM encodings, `[[clang::musttail]]` / `[[gnu::musttail]]` tail-call lowering, native ARM64 NEON auto-vectorization (`sema_neon.h`), and expanded Linux library coverage. Earlier custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) remain dropped in favor of upstream codegen, keeping `warpcc` diffs small and cleanly isolated for future upstream merges.
 
 ---
 
@@ -35,7 +35,7 @@ An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.
 
 5. **10 Built-In Compile-Time Plugins (`-DFTLC_PLUGINS`)**
    - Includes all 8 upstream FTLC `0.5.0` MIT plugins (`csv`, `json`, `layout`, `re` Thompson-DFA regex, `si`, `soa`, `sql`, `toml`) plus 2 WarpDB MIT plugins:
-     - `plugins/warpdb/udf_guard.cpp` and `src/ir/udf_verify.h`: Compile-time `[[warpdb::udf]]` and `[[warpdb::arena]]` capability gate auditing both the AST call graph and lowered IR (`45/45` adversarial vectors blocked at compile time, including digraphs, inline assembly, raw pointer casts, volatile/atomic operations, external I/O, and unallowlisted callees).
+     - `plugins/warpdb/udf_guard.cpp` and `src/ir/udf_verify.h`: Compile-time `[[warpdb::udf]]` and `[[warpdb::arena]]` capability gate auditing both the AST call graph and lowered IR (`48/48` adversarial vectors blocked at compile time, including digraphs, inline assembly, raw pointer casts, pointer-to-member-function calls, volatile/atomic operations, external I/O, and unallowlisted callees).
      - `plugins/warpdb/warpdb_schema.cpp`: Overflow-safe schema provider and `wsql` typed SQL literal validator against `.warpdb` table metadata at compile time.
 
 6. **Allocator Large-Buffer Cache Tuning (`src/rt/runtime/malloc.c`)**

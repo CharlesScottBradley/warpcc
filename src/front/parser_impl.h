@@ -1482,6 +1482,13 @@ class Parser : TokenCursor, ParseState, SoftState {
         bool dropped = false;
     };
     Vec<ViewCall> view_calls_;
+    struct ViewSafetyEvent {
+        Func* in;
+        Plugin::SafetyEvent::Kind kind;
+        SrcLoc loc;
+        u32 ns = 0;
+    };
+    Vec<ViewSafetyEvent> view_safety_events_;
     struct ViewAttr {
         void* entity;
         u32 member;
@@ -1496,6 +1503,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     };
     Vec<DeriveAccess> derive_access_;
     usize note_call(Func* callee, StringView name, Type* object, const Vec<Expr*>& args, SrcLoc loc);
+    void note_safety_event(Plugin::SafetyEvent::Kind kind, SrcLoc loc);
     Expr* noted_call(usize rec, Expr* call);
     void note_decl(u32 sym, EntryKind kind, void* p, SrcLoc loc);
     void note_operator(ExprKind op, Expr* l, Expr* r, SrcLoc loc);

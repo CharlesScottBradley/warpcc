@@ -243,7 +243,7 @@ Stmt* Parser::asm_impossible_stmt(SrcLoc loc) {
 }
 
 Stmt* Parser::asm_stmt(SrcLoc loc) {
-    if (view_on_) note_call(nullptr, "__warpcc_inline_asm", nullptr, {}, loc);
+    if (view_on_) note_safety_event(Plugin::SafetyEvent::Kind::InlineAsm, loc);
     expect(Tok::LParen);
     String tmpl;
     while (is(Tok::StrLit)) tmpl += lx_.strings[next().str];

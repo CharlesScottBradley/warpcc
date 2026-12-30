@@ -366,6 +366,7 @@ struct LexOptions {
     u32 defer_line = 0;
     u8 contracts = 0;
     bool openmp = false;
+    bool allow_host_includes = true;
 };
 extern LexOptions lex_options;
 #if defined(__linux__) || defined(__APPLE__)

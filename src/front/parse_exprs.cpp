@@ -2594,6 +2594,7 @@ Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
         }
         Vec<Expr*> full{obj};
         full.insert(full.end(), args.begin(), args.end());
+        if (view_on_) note_safety_event(Plugin::SafetyEvent::Kind::IndirectCall, loc);
         e = call_through_pointer(pmf, e->ty->base, full, loc);
         if (pre) {
             bool lv = e->is_lvalue();
@@ -2603,12 +2604,12 @@ Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
         return e;
     }
     if (is_function_wrapper(e->ty)) {
-        if (view_on_) note_call(nullptr, "__warpcc_indirect_call", nullptr, args, loc);
+        if (view_on_) note_safety_event(Plugin::SafetyEvent::Kind::IndirectCall, loc);
         return call_function(e, args, loc);
     }
     bool fp = e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func;
     if (fp || (e->kind == ExprKind::Deref && e->ty->kind == TypeKind::Func)) {
-        if (view_on_) note_call(nullptr, "__warpcc_indirect_call", nullptr, args, loc);
+        if (view_on_) note_safety_event(Plugin::SafetyEvent::Kind::IndirectCall, loc);
         Type* fty = fp ? e->ty->base : e->ty;
         for (usize i = 0; cxx() && !in_runtime() && i < min(args.size(), fty->params.size()); ++i) {
             if (fty->params[i]->is_ptr()) check_qual_drop(args[i], fty->params[i]);

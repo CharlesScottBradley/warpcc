@@ -136,40 +136,10 @@ Program Parser::run() {
         };
         bind_wjit_rt("__warpcc_jit_tls_get", "__warpcc_jit_tls_get");
         bind_wjit_rt("__warpcc_jit_environ", "__warpcc_jit_environ");
-        bool wjit_has_threads = false;
         if constexpr (target_os_linux) {
             bind_wjit_rt("__warpcc_jit_thread_spawn", "__warpcc_jit_thread_spawn");
             bind_wjit_rt("__warpcc_jit_thread_exit", "__warpcc_jit_thread_exit");
-            if (Func* tc = runtime_func("__ftl_thread_create"); tc && tc->referenced) {
-                wjit_has_threads = true;
-                if (runtime_func("__ftl_wjit_thread_tramp")) {
-                    Func* tt = rt("__ftl_wjit_thread_tramp");
-                    prog_.roots.push_back(tt);
-                    prog_.host_names[tt][2] = interner().intern("__ftl_wjit_thread_tramp") + 1;
-                }
-            }
         }
-        bool need_tls = wjit_has_threads;
-        bool need_env = false;
-        bool need_fini = (prog_.global_init != nullptr);
-        for (const Var* v : prog_.globals) {
-            if (!v || !v->referenced) continue;
-            if (v->tls) need_tls = true;
-            StringView vn = interner().name(v->name);
-            if (vn == "environ") need_env = true;
-            else if (vn == "__ftl_statics_hook" || vn == "__ftl_atexit_hook" || vn == "__ftl_fflush_hook")
-                need_fini = true;
-        }
-        if (need_tls) {
-            if (runtime_func("__ftl_wjit_tls_get")) prog_.roots.push_back(rt("__ftl_wjit_tls_get"));
-        }
-        if (need_env) {
-            if (runtime_func("__ftl_wjit_init_env")) prog_.roots.push_back(rt("__ftl_wjit_init_env"));
-        }
-        if (need_fini) {
-            if (runtime_func("__ftl_wjit_fini")) prog_.roots.push_back(rt("__ftl_wjit_fini"));
-        }
-        if (need_tls || need_env || need_fini || wjit_has_threads) drain_lazy();
     } else if (parse_setup.shared) {
         if (hook(HookId::rt_shared_tls_get)) prog_.roots.push_back(rt(HookId::rt_shared_tls_get));
         if (runtime_func("__ftl_shared_fini")) prog_.roots.push_back(rt("__ftl_shared_fini"));
@@ -340,6 +310,40 @@ Program Parser::run() {
     if (!prog_.main && global_init_ && !global_init_->body->list().empty()) {
         prog_.global_init = global_init_;
         prog_.roots.push_back(global_init_);
+    }
+    if (parse_setup.emit_jit_blob) {
+        bool wjit_has_threads = false;
+        if constexpr (target_os_linux) {
+            if (Func* tc = runtime_func("__ftl_thread_create"); tc && tc->referenced) {
+                wjit_has_threads = true;
+                if (runtime_func("__ftl_wjit_thread_tramp")) {
+                    Func* tt = rt("__ftl_wjit_thread_tramp");
+                    prog_.roots.push_back(tt);
+                    prog_.host_names[tt][2] = interner().intern("__ftl_wjit_thread_tramp") + 1;
+                }
+            }
+        }
+        bool need_tls = wjit_has_threads;
+        bool need_env = false;
+        bool need_fini = (prog_.global_init != nullptr);
+        for (const Var* v : prog_.globals) {
+            if (!v || !v->referenced) continue;
+            if (v->tls) need_tls = true;
+            StringView vn = interner().name(v->name);
+            if (vn == "environ") need_env = true;
+            else if (vn == "__ftl_statics_hook" || vn == "__ftl_atexit_hook" || vn == "__ftl_fflush_hook")
+                need_fini = true;
+        }
+        if (need_tls) {
+            if (runtime_func("__ftl_wjit_tls_get")) prog_.roots.push_back(rt("__ftl_wjit_tls_get"));
+        }
+        if (need_env) {
+            if (runtime_func("__ftl_wjit_init_env")) prog_.roots.push_back(rt("__ftl_wjit_init_env"));
+        }
+        if (need_fini) {
+            if (runtime_func("__ftl_wjit_fini")) prog_.roots.push_back(rt("__ftl_wjit_fini"));
+        }
+        if (need_tls || need_env || need_fini || wjit_has_threads) drain_lazy();
     }
     std::erase(prog_.globals, nullptr);
     prog_.vec_layout = hook(HookId::vec_layout);

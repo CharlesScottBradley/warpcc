@@ -1065,6 +1065,93 @@ extern "C" double rel32_tail_probe(double x) {
             }
 #endif
         }
+
+        // (k) v0.3.3: preloaded CoW <ranges> + 0.5.6 rbegin()/<=> order, WJIT static dtor without atexit,
+        //     --no-host-includes blocking #embed, and live dynamic environ after host setenv realloc.
+        {
+            // F-C1: Preloaded CoW header delta preserves canonical prelude order for <ranges> and <vector> rbegin()/<=>
+            const char* cpp_ranges = R"CPP(
+#include <algorithm>
+#include <ranges>
+#include <vector>
+extern "C" int v033_ranges_rbegin(int n) {
+    std::vector<int> v;
+    for (int i = 1; i <= n; ++i) v.push_back(i * 2);
+    static_assert(std::ranges::input_range<std::vector<int>>);
+    int sum = 0;
+    for (auto it = v.rbegin(); (it <=> v.rend()) < 0; ++it) sum += *it;
+    return sum;
+}
+)CPP";
+            WarpccJitMod* rgm = must_compile_load(ctx, cpp_ranges);
+            auto rgfn = rgm ? reinterpret_cast<int (*)(int)>(warpcc_jit_sym(rgm, "v033_ranges_rbegin")) : nullptr;
+            check(rgfn && rgfn(5) == 30, "v033_preloaded_cow_ranges_and_rbegin_spaceship");
+            if (rgm) warpcc_jit_unload(rgm);
+
+            // F-C2: WJIT static C++ destructor runs on unload even without std::atexit or printf
+            static std::atomic<int> dtor_only_hits{0};
+            static auto mark_dtor_only = +[](int v) { dtor_only_hits.fetch_add(v); };
+            dtor_only_hits.store(0);
+            WarpccHostSym dsym[] = {{"test_mark_dtor_only", reinterpret_cast<void*>(mark_dtor_only)}};
+            const char* dtor_only_src = R"CPP(
+extern "C" void test_mark_dtor_only(int v);
+struct DtorOnly {
+    ~DtorOnly() { test_mark_dtor_only(77); }
+};
+static DtorOnly g_dtor_only;
+extern "C" int ping() { return 1; }
+)CPP";
+            WarpccJitMod* dom = must_compile_load(ctx, dtor_only_src, dsym, 1);
+            if (dom) {
+                auto pfn = reinterpret_cast<int (*)()>(warpcc_jit_sym(dom, "ping"));
+                if (pfn) (void)pfn();
+                warpcc_jit_unload(dom);
+            }
+            check(dtor_only_hits.load() == 77, "v033_wjit_static_dtor_no_atexit",
+                  "hits=" + std::to_string(dtor_only_hits.load()));
+
+            // F-C3: --no-host-includes blocks #embed even with zero #include directives
+            const char* embed_src = R"CPP(
+static const unsigned char kSecret[] = {
+#embed "/etc/hosts" limit(4)
+};
+extern "C" int leak_embed() { return kSecret[0]; }
+)CPP";
+            char* ediag = nullptr;
+            WarpccJitMod* em = warpcc_jit_compile_and_load(ctx, embed_src, std::strlen(embed_src), nullptr, 0, &ediag);
+            check(em == nullptr, "v033_no_host_includes_blocks_embed");
+            if (em) warpcc_jit_unload(em);
+            if (ediag) warpcc_jit_free(ediag);
+
+            // B-H2: WJIT getenv reads live host environ dynamically after host setenv forces environ realloc
+            const char* env_src = R"CPP(
+#include <cstdlib>
+#include <cstring>
+extern "C" int check_live_env(const char* name, const char* expect) {
+    const char* v = std::getenv(name);
+    return (v && std::strcmp(v, expect) == 0) ? 1 : 0;
+}
+)CPP";
+            WarpccJitMod* evm = must_compile_load(ctx, env_src);
+            auto evfn = evm ? reinterpret_cast<int (*)(const char*, const char*)>(warpcc_jit_sym(evm, "check_live_env")) : nullptr;
+            bool env_ok = false;
+            if (evfn) {
+                // Force host environ array reallocation AFTER the WJIT module is already loaded
+                for (int k = 0; k < 64; ++k) {
+                    std::string kn = "WARPCC_V033_REALLOC_" + std::to_string(k);
+                    ::setenv(kn.c_str(), "pad_value_1234567890", 1);
+                }
+                ::setenv("WARPCC_V033_LIVE_ENV", "reallocated-ok", 1);
+                env_ok = (evfn("WARPCC_V033_LIVE_ENV", "reallocated-ok") == 1);
+                ::unsetenv("WARPCC_V033_LIVE_ENV");
+                for (int k = 0; k < 64; ++k) {
+                    std::string kn = "WARPCC_V033_REALLOC_" + std::to_string(k);
+                    ::unsetenv(kn.c_str());
+                }
+            }
+            check(env_ok, "v033_wjit_live_environ_after_setenv_realloc");
+            if (evm) warpcc_jit_unload(evm);
+        }
     }
 
     warpcc_jit_destroy(ctx);
