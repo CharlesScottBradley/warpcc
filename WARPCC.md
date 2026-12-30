@@ -1,14 +1,14 @@
 # warpcc
 
-An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.6`) adding `libwarpcc` v0.3 zero-disk in-process W^X JIT compilation (`WJIT0002` + preloaded standby `--jit-server` + pure C23 mode), pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` capability gate with IR verification and `warpdb_schema`), and multi-slot large-allocation caching.
+An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.7`) adding `libwarpcc` v0.3 zero-disk in-process W^X JIT compilation (`WJIT0002` + preloaded standby `--jit-server` + pure C23 mode), pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` capability gate with IR verification and `warpdb_schema`), and multi-slot large-allocation caching.
 
 > **Trademark and License Notice:** `warpcc` is an independent, modified fork of FTLC (`MIT License`, Copyright (c) 2026 Rysana, Inc.). Per Rysana's trademark policy, this modified distribution uses the distinct name `warpcc`. All upstream MIT and third-party notices in [LICENSE](LICENSE) are preserved intact, and all new modular C++23 subsystems are released under the same MIT License (`Copyright (c) 2026 Charles Scott Bradley`).
 
 ---
 
-## Upstream `0.5.6` Alignment
+## Upstream `0.5.7` Alignment
 
-`warpcc v0.3.3` merges upstream `rysana-os/ftlc 0.5.6` (`8258589`), adopting overloaded `std::string` and `std::vector` member lookup with class iterators, `std::reverse_iterator` `rbegin()` across containers, stricter non-template `static_assert` checking, `mem2reg` `live_in` pruning, `eager_select` lowering, shorter x86-64 ModRM encodings, `[[clang::musttail]]` / `[[gnu::musttail]]` tail-call lowering, native ARM64 NEON auto-vectorization (`sema_neon.h`), and expanded Linux library coverage. Earlier custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) remain dropped in favor of upstream codegen, keeping `warpcc` diffs small and cleanly isolated for future upstream merges.
+`warpcc v0.3.4` merges upstream `rysana-os/ftlc 0.5.7` (`b4d0130`), adopting multi-TU isolation across multi-file builds, expanded loop and SLP auto-vectorization (byte loops, reductions, `!=` loop exits, `std::clamp`, `memmove`, `strcspn`, `ranges::copy`), ARM64 fetch-group loop-split alignment (`text_start` extended accurately across executable, `-shared`, and `WJIT` layouts), cross-thread large-allocation caching (`__ftl_big_shared` composed with `warpcc`'s 4-slot best-fit per-thread cache), faster libm remainder/logb/ldexp/fmod routines, stricter standard C++ checking, and upstream adoption of our contiguous `Op::Arg` ordering fix in `src/ir/host_names.cpp` (reducing `warpcc`'s fork delta in that file to zero). Earlier custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) remain dropped in favor of upstream codegen, keeping `warpcc` diffs small and cleanly isolated for future upstream merges.
 
 ---
 
@@ -34,30 +34,28 @@ An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.
    - Lock-free hardware `#pragma omp atomic` ([src/rt/prelude/omp.hpp](src/rt/prelude/omp.hpp)) and zero-dependency embedded futex/ulock persistent thread-pool runtime with Dekker spin-aware wakeups ([src/rt/runtime/omp.c](src/rt/runtime/omp.c)).
 
 5. **10 Built-In Compile-Time Plugins (`-DFTLC_PLUGINS`)**
-   - Includes all 8 upstream FTLC `0.5.0` MIT plugins (`csv`, `json`, `layout`, `re` Thompson-DFA regex, `si`, `soa`, `sql`, `toml`) plus 2 WarpDB MIT plugins:
+   - Includes all 8 upstream FTLC `0.5.7` MIT plugins (`csv`, `json`, `layout`, `re` Thompson-DFA regex, `si`, `soa`, `sql`, `toml`) plus 2 WarpDB MIT plugins:
      - `plugins/warpdb/udf_guard.cpp` and `src/ir/udf_verify.h`: Compile-time `[[warpdb::udf]]` and `[[warpdb::arena]]` capability gate auditing both the AST call graph and lowered IR (`48/48` adversarial vectors blocked at compile time, including digraphs, inline assembly, raw pointer casts, pointer-to-member-function calls, volatile/atomic operations, external I/O, and unallowlisted callees).
      - `plugins/warpdb/warpdb_schema.cpp`: Overflow-safe schema provider and `wsql` typed SQL literal validator against `.warpdb` table metadata at compile time.
 
 6. **Allocator Large-Buffer Cache Tuning (`src/rt/runtime/malloc.c`)**
-   - Expands `__ftl_big_cache` from 2 to 4 best-fit per-thread slots and raises active-cycling `__ftl_purge_shift` ceiling from 2 to 4 to reduce mmap/munmap churn during multi-threaded analytical queries.
+   - Composes `warpcc`'s 4-slot best-fit per-thread `__ftl_big_cache[4]` with upstream FTLC `0.5.7`'s 4-slot lock-free cross-thread `__ftl_big_shared[4]` slab cache (and raises active-cycling `__ftl_purge_shift` ceiling from 2 to 4) to reduce mmap/munmap churn during multi-threaded analytical queries.
 
 ---
 
 ## Building and Testing (C++23)
 
 ```sh
-make              # auto-bootstraps FTLC 0.5.0 if needed and builds native build/warpcc
-make libjit       # builds build/libwarpcc.{dylib,so} and build/libwarpcc.a
-make all          # builds a64-macos, a64-linux, x64-linux, and libjit with 0 warnings
-make test-libjit  # runs the 48-check C++ libwarpcc suite and Python ctypes C-ABI check
-make test-macos   # compiles and runs the 56-check C++23 suite on Apple Silicon macOS
-make test-linux   # compiles and runs the 50-check C++23 suite on ARM64/x64 Linux
+make               # auto-bootstraps verified FTLC 0.5.7 if needed and builds native build/warpcc
+make libjit        # builds build/libwarpcc.{dylib,so} and build/libwarpcc.a
+make all           # builds a64-macos, a64-linux, x64-linux, and libjit with 0 warnings
+make sync-ftlc     # installs SHA-256-verified stock FTLC matching src/version.h into ~/.ftlc/bin/ftlc
+make install-local # installs warpcc, libwarpcc, and warpcc_jit.h into ~/.ftlc
+make test-libjit   # runs the 61-check C++ libwarpcc suite and Python ctypes C-ABI check
+make test-macos    # compiles and runs the 59-check C++23 suite on Apple Silicon macOS
+make test-linux    # compiles and runs the 53-check C++23 suite on ARM64/x64 Linux
 ```
 
-## Verification Summary (`v0.3.1`: `FTLC 0.5.5` Base + `libwarpcc` v0.3.1)
+## Verification Summary (`v0.3.4`: `FTLC 0.5.7` Base + `libwarpcc` v0.3)
 
-- **x86_64 `WJIT_RELOC_X64_REL32` Fix (`v0.3.1`):** Phase 1 validation and Phase 4 relocation patching in `src/jit/warpcc_jit.cpp` accept negative trailing-immediate RIP-relative addends targeting `.rodata+0` / `.data+0` with full bounds checking and `__int128` displacement arithmetic, plus additive `warpcc_jit_abi_version()` (`1`).
-
-- **Apple Silicon macOS (18 cores):** `stage2 == stage3` byte-for-byte self-host verified, `56/56` compiler/runtime tests (including `45/45` UDF attack rejections and `32/32` Wave 4B dynlink/OpenMP/`wsql` regressions), `54/54` `libwarpcc` JIT tests (zero-header C23 `-O3` `1.16 ms` median / `-O0` `0.96 ms`, C++23 `-O3` `1.31 ms`, 100-cycle full compile/load/call `1.41 ms` median, `4.3 us` cached reload, 200k `[[clang::musttail]]` tail recursion, portable GNU vector NEON, standby recovery), and Python `ctypes` C-ABI check.
-- **ARM64 Linux (20 cores):** `stage2 == stage3` byte-for-byte self-host verified, `50/50` compiler/runtime tests, `54/54` `libwarpcc` JIT tests (zero-header C23 `-O3` `2.33 ms` median / `-O0` `2.06 ms`, C++23 `-O3` `2.67 ms`), and Python `ctypes` C-ABI check.
-- **x86-64 Linux (`x64-linux`):** Zero-warning `-Werror` cross-build verified alongside `a64-macos` and `a64-linux`.
+- **3-Platform Native CI (`macos-arm64`, `linux-arm64`, `linux-x86_64`):** `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror`, byte-identical `stage2 == stage3` self-host on all three targets, full compiler/runtime/plugin/OpenMP/`v0.3.3`/`v0.3.4` suites (`59/59` macOS, `53/53` Linux, including `48/48` UDF attack rejections), and `61/61` `libwarpcc` JIT + Python ctypes C-ABI checks.

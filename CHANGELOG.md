@@ -2,6 +2,18 @@
 
 All notable `warpcc` and `libwarpcc` changes beyond upstream `rysana-os/ftlc` are documented here.
 
+## [0.3.4] - 2026-12-30
+
+### Upstream Alignment
+- Merged upstream `rysana-os/ftlc 0.5.7` (`b4d0130`), adopting multi-TU isolation across multi-file compilations (40+ fixed issues), expanded loop and SLP auto-vectorization (byte loops, reductions, `!=` loop exits, `std::clamp`, `memmove`, `strcspn`, `ranges::copy`), ARM64 fetch-group loop-split alignment (`split_loops`), cross-thread large-allocation caching (`__ftl_big_shared`), faster `remainder`/`remquo`/`ilogb`/`logb`/`ldexp`/`fmod`, stricter standard C++ checking, plugin `plugin`/`userdata` fields, and `rt_sigprocmask` thread-creation race fixes.
+- Dropped `warpcc`'s fork delta in `src/ir/host_names.cpp` completely after upstream `0.5.7` adopted contiguous leading-`Op::Arg` emission alongside wasm32 `narrow_pointer`.
+
+### Added & Improved
+- **Truthful A64 `text_start(const LinkImage&)` across all output modes (`src/os/macos/macho.cpp`, `src/os/linux/elf.cpp`, `src/os/linux/elf_dyn.h`):** Returned `0` for page-aligned `WJIT` blobs (`emit_jit_blob`) and the exact 5-program-header `.so` `.text` offset for Linux `-shared` libraries (shared with `elf_dyn.h`) so FTLC `0.5.7`'s ARM64 `split_loops` pass aligns hot loops against true runtime cache-line boundaries in every output mode.
+- **Composed 4+4 large-allocation cache (`src/rt/runtime/malloc.c`):** Combined `warpcc`'s 4-slot best-fit per-thread `__ftl_big_cache[4]` with upstream `0.5.7`'s 4-slot lock-free cross-thread `__ftl_big_shared[4]` cache (scanning all 4 per-thread and 4 shared slots in `__ftl_free_dead`) while preserving `WJIT` host-allocator routing.
+- **Single-source-of-truth local sync and install (`scripts/sync_ftlc.sh`, `Makefile`, `.github/workflows/release.yml`):** Added SHA-256-verifying `scripts/sync_ftlc.sh` reading `src/version.h`, wired `make sync-ftlc`, `make install-local`, and `make clean` (with `make bootstrap` reusing `scripts/sync_ftlc.sh` directly), and removed the stale hardcoded version fallback from `release.yml`.
+- **Regression coverage (`tests_warpcc/test_v0_3_4_regressions.py`):** Added automated checks for WJIT hot-loop emission, 4+4 multi-threaded large-allocation stress, Linux `-shared` `.dynsym` hygiene (confirming `__libc_single_threaded` is never exported), multi-TU isolation, and `scripts/sync_ftlc.sh --print-version`.
+
 ## [0.3.3] - 2026-12-30
 
 ### Upstream Alignment

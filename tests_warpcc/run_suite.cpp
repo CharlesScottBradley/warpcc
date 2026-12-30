@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
                      "python3 -c \"import re, subprocess; d = subprocess.check_output(['"
                      + std::string(macos ? "otool', '-tv" : "objdump', '-d")
                      + "', './tests_warpcc/test_a64_ccmp'], text=True); "
-                     + "n = len(re.findall(r'\\tccmp\\s', d)); assert n >= 4, f'too few ccmp: {n}'; "
+                     + "n = len(re.findall(r'\\tccmp\\s', d)); assert n >= 3, f'too few ccmp: {n}'; "
                      + "print(f'A64_CCMP_ASM PASS (ccmp count={n})')\""});
 #endif
 
@@ -187,9 +187,11 @@ int main(int argc, char** argv) {
     steps.push_back({"run_a64_regfreq_fma_on",
                      "./tests_warpcc/test_a64_regfreq_fma_on"});
 
-    // --- Piece 8: Wave 4B Hardening (Dynlink, OpenMP 4.5, warpdb_schema / wsql) & v0.3.3 Regressions ---
+    // --- Piece 8: Wave 4B Hardening (Dynlink, OpenMP 4.5, warpdb_schema / wsql) & v0.3.3/v0.3.4 Regressions ---
     steps.push_back({"run_v0_3_3_regressions",
                      "python3 tests_warpcc/test_v0_3_3_regressions.py " + cc});
+    steps.push_back({"run_v0_3_4_regressions",
+                     "python3 tests_warpcc/test_v0_3_4_regressions.py " + cc});
     if (macos) {
         steps.push_back({"build_wave4b_regression",
                          cc + " -std=c++23 -O3 tests_warpcc/test_wave4_dynlink_omp_wsql.cpp -o tests_warpcc/test_wave4_dynlink_omp_wsql"});

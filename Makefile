@@ -3,6 +3,7 @@
 # Unified C++23 build & verification Makefile for warpcc (independent MIT fork of rysana-os/ftlc).
 
 FTLC_BASE_TAG ?= $(shell sed -n 's/.*ftlc_public_version = "\([^"]*\)".*/\1/p' src/version.h)
+PREFIX        ?= $(HOME)/.ftlc
 HOST_OS       := $(shell uname -s)
 HOST_ARCH     := $(shell uname -m)
 
@@ -53,7 +54,7 @@ TOOL_FLAGS := -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter
 FLAGS      := $(TOOL_FLAGS) -Werror
 PLUG_FLAGS := -DFTLC_PLUGINS -Iplugins
 
-.PHONY: host all libjit test-libjit bootstrap mkembed macos linux-a64 linux-x64 test-macos test-linux
+.PHONY: host all libjit test-libjit bootstrap sync-ftlc install-local clean mkembed macos linux-a64 linux-x64 test-macos test-linux
 
 # Default target: build native build/warpcc for the current host OS/arch
 host: bootstrap mkembed
@@ -98,27 +99,23 @@ bootstrap:
 			chmod +x "$(BOOTSTRAP)"; \
 			echo "Using PATH warpcc as $(BOOTSTRAP)"; \
 		else \
-			URL="https://github.com/rysana-os/ftlc/releases/download/$(FTLC_BASE_TAG)/ftlc-$(HOST_TARGET)"; \
-			SUMS_URL="https://github.com/rysana-os/ftlc/releases/download/$(FTLC_BASE_TAG)/checksums.txt"; \
-			echo "Downloading official FTLC $(FTLC_BASE_TAG) bootstrap -> $(BOOTSTRAP) ($$URL)"; \
-			TMPD="$$(mktemp -d)"; \
-			trap 'rm -rf "$$TMPD"' EXIT; \
-			curl -fsSL "$$SUMS_URL" -o "$$TMPD/checksums.txt"; \
-			curl -fsSL "$$URL" -o "$$TMPD/ftlc-$(HOST_TARGET)"; \
-			EXP="$$(awk '{sub(/^[*]/, "", $$2); sub(/^\.\//, "", $$2); if ($$2 == "ftlc-$(HOST_TARGET)") print $$1}' "$$TMPD/checksums.txt")"; \
-			if command -v sha256sum >/dev/null 2>&1; then \
-				GOT="$$(sha256sum "$$TMPD/ftlc-$(HOST_TARGET)" | awk '{print $$1}')"; \
-			else \
-				GOT="$$(shasum -a 256 "$$TMPD/ftlc-$(HOST_TARGET)" | awk '{print $$1}')"; \
-			fi; \
-			if [ -z "$$EXP" ] || [ "$$EXP" != "$$GOT" ]; then \
-				echo "ERROR: SHA-256 mismatch for ftlc-$(HOST_TARGET): expected=$$EXP got=$$GOT" >&2; \
-				exit 1; \
-			fi; \
-			install -m 755 "$$TMPD/ftlc-$(HOST_TARGET)" "$(BOOTSTRAP)"; \
-			rm -rf "$$TMPD"; \
+			./scripts/sync_ftlc.sh --version "$(FTLC_BASE_TAG)" --target "$(HOST_TARGET)" --out "$(BOOTSTRAP)"; \
 		fi; \
 	fi
+
+sync-ftlc:
+	./scripts/sync_ftlc.sh --version "$(FTLC_BASE_TAG)" --target "$(HOST_TARGET)" --out "$(PREFIX)/bin/ftlc"
+
+install-local: host libjit
+	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib" "$(PREFIX)/include"
+	install -m 755 build/warpcc "$(PREFIX)/bin/warpcc"
+	install -m 755 $(LIBJIT_SO) "$(PREFIX)/lib/$(notdir $(LIBJIT_SO))"
+	install -m 644 build/libwarpcc.a "$(PREFIX)/lib/libwarpcc.a"
+	install -m 644 include/warpcc_jit.h "$(PREFIX)/include/warpcc_jit.h"
+	@echo "Installed warpcc and libwarpcc into $(PREFIX)"
+
+clean:
+	rm -rf build
 
 mkembed: bootstrap
 	@mkdir -p build

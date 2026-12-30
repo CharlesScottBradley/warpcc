@@ -90,7 +90,7 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
     const u16 n_phdrs = is_shared ? 5 : 7;
     const usize ehdr_phdr_size = 64 + usize(n_phdrs) * 56;
     const usize text_align = max<usize>(16, img.code_align);
-    const usize text_off = align_up(ehdr_phdr_size, text_align);
+    const usize text_off = is_shared ? text_start(img) : align_up(ehdr_phdr_size, text_align);
     const u64 text_addr = image_base + text_off;
 
     const usize stub_size = is_a64 ? 12 : 6;

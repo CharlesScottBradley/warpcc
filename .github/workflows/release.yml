@@ -183,7 +183,9 @@ jobs:
           tag, out = sys.argv[1], sys.argv[2]
           ver_src = open("src/version.h", encoding="utf-8").read()
           m = re.search(r'ftlc_public_version\s*=\s*"([^"]+)"', ver_src)
-          ftlc_ver = m.group(1) if m else "0.5.6"
+          if not m:
+              raise SystemExit("ERROR: failed to parse ftlc_public_version from src/version.h")
+          ftlc_ver = m.group(1)
           body = textwrap.dedent(f"""\
               # warpcc {tag}
 
