@@ -366,6 +366,37 @@ void __ftl_shared_fini(void) {
   }
 }
 
+#if defined(__aarch64__) && !defined(__ftl_host_os__)
+__attribute__((noinline)) int __ftl_detect_lse_auxv(void) {
+  long fd = __builtin_syscall(__FTL_NR_openat, -100L, (long)"/proc/self/auxv", 02000000L, 0L);
+  if (fd < 0) return 0;
+  unsigned long buf[32];
+  int has_lse = 0;
+  for (;;) {
+    long n = __builtin_syscall(__FTL_NR_read, fd, (long)buf, (long)sizeof(buf));
+    if (n <= 0) break;
+    long pairs = n / (long)(2 * sizeof(unsigned long));
+    int done = 0;
+    for (long i = 0; i < pairs; ++i) {
+      unsigned long k = buf[2 * i];
+      unsigned long v = buf[2 * i + 1];
+      if (k == 0UL) {
+        done = 1;
+        break;
+      }
+      if (k == 16UL) {
+        has_lse = (int)((v >> 8) & 1UL);
+        done = 1;
+        break;
+      }
+    }
+    if (done) break;
+  }
+  __builtin_syscall(__FTL_NR_close, fd);
+  return has_lse;
+}
+#endif
+
 long __ftl_clone(long flags, char* stack, int* ptid, int* ctid, char* tls, struct __ftl_thread* t) {
   if (!flags) __ftl_thread_main(t);
   return __builtin_syscall(__FTL_NR_clone, flags, (long)stack, (long)ptid, (long)ctid, (long)tls);

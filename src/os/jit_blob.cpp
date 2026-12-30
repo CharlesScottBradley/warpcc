@@ -428,7 +428,8 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
     hdr.os = w_os;
     hdr.flags = WJIT_FLAG_HAS_INIT
         | (fini_off != kNoOffset ? WJIT_FLAG_HAS_FINI : 0u)
-        | (mod_id_off != kNoOffset ? WJIT_FLAG_HAS_MOD_ID : 0u);
+        | (mod_id_off != kNoOffset ? WJIT_FLAG_HAS_MOD_ID : 0u)
+        | (arch_info.arch == Arch::A64 && a64_lse ? WJIT_FLAG_A64_LSE : 0u);
     hdr.code_size = u32(code_buf.size());
     hdr.code_align = img.code_align ? img.code_align : 16u;
     hdr.rodata_size = u32(rodata.size());

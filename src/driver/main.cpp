@@ -1260,9 +1260,10 @@ Options parse_args(int argc, char** argv) {
         } else if (a.starts_with("-W")) continue;
         else if (Ftl::target_is_x64 && (a == "-mno-sse" || a == "-mno-sse2"))
             option_error("'%s': FTLC does not support x86-64 code without SSE2", a.c_str());
-        else if (isa.apply(a)) continue;
+        else if (Ftl::target_is_x64 && isa.apply(a)) continue;
         else if (Ftl::target_is_x64 && a.starts_with("-march="))
             option_error("'%s': unknown CPU (for example haswell, x86-64-v3, znver4, native)", a.c_str());
+        else if (Ftl::arch_info.arch == Ftl::Arch::A64 && a.starts_with("-mtune=")) continue;
         else if (Ftl::arch_info.arch == Ftl::Arch::A64
                  && (a.starts_with("-march=") || a.starts_with("-mcpu=") || a.ends_with("outline-atomics"))) {
             bool arch = a.starts_with("-march=");

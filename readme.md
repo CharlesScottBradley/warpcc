@@ -23,7 +23,7 @@ make test-linux   # runs the 53-check Linux compiler and runtime suite
 ## Documentation
 
 - [WARPCC.md](WARPCC.md): Architecture of all `warpcc` subsystems and upstream `0.5.7` alignment.
-- [CHANGELOG.md](CHANGELOG.md): Version history across `v0.1.0` through `v0.3.4`.
+- [CHANGELOG.md](CHANGELOG.md): Version history across `v0.1.0` through `v0.3.5`.
 - [LIBWARPCC_VERDICT.md](LIBWARPCC_VERDICT.md): `libwarpcc` baseline implementation report, kill-gate measurements, sanitizer sweeps, and limits across Apple Silicon macOS, ARM64 Linux, and x86-64 Linux.
 - [docs/start-here.md](docs/start-here.md) and [docs/plugins.md](docs/plugins.md): Upstream FTLC language, compiler, and plugin documentation.
 

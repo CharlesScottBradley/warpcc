@@ -8,7 +8,7 @@ An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.
 
 ## Upstream `0.5.7` Alignment
 
-`warpcc v0.3.4` merges upstream `rysana-os/ftlc 0.5.7` (`b4d0130`), adopting multi-TU isolation across multi-file builds, expanded loop and SLP auto-vectorization (byte loops, reductions, `!=` loop exits, `std::clamp`, `memmove`, `strcspn`, `ranges::copy`), ARM64 fetch-group loop-split alignment (`text_start` extended accurately across executable, `-shared`, and `WJIT` layouts), cross-thread large-allocation caching (`__ftl_big_shared` composed with `warpcc`'s 4-slot best-fit per-thread cache), faster libm remainder/logb/ldexp/fmod routines, stricter standard C++ checking, and upstream adoption of our contiguous `Op::Arg` ordering fix in `src/ir/host_names.cpp` (reducing `warpcc`'s fork delta in that file to zero). Earlier custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) remain dropped in favor of upstream codegen, keeping `warpcc` diffs small and cleanly isolated for future upstream merges.
+`warpcc v0.3.5` builds on the `rysana-os/ftlc 0.5.7` (`b4d0130`) base with native ARM64 Linux LSE atomic support across both `WJIT0002` (`libwarpcc`, gating x86-64 `isa.apply()` behind `target_is_x64` so `-march=native` emits direct single-instruction `ldadd`/`casal` with `WJIT_FLAG_A64_LSE` load-time CPU verification) and portable `-shared` `.so` libraries (zero-libc `/proc/self/auxv` LSE detection at module init). Earlier custom ARM64 backend patches (`pr/a64-perf`, `pr/a64-neon`, `pr/a64-regfreq-fma`) remain dropped in favor of upstream `0.5.7` codegen, keeping `warpcc` diffs small and cleanly isolated for future upstream merges.
 
 ---
 
@@ -56,6 +56,6 @@ make test-macos    # compiles and runs the 59-check C++23 suite on Apple Silicon
 make test-linux    # compiles and runs the 53-check C++23 suite on ARM64/x64 Linux
 ```
 
-## Verification Summary (`v0.3.4`: `FTLC 0.5.7` Base + `libwarpcc` v0.3)
+## Verification Summary (`v0.3.5`: `FTLC 0.5.7` Base + `libwarpcc` v0.3)
 
-- **3-Platform Native CI (`macos-arm64`, `linux-arm64`, `linux-x86_64`):** `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror`, byte-identical `stage2 == stage3` self-host on all three targets, full compiler/runtime/plugin/OpenMP/`v0.3.3`/`v0.3.4` suites (`59/59` macOS, `53/53` Linux, including `48/48` UDF attack rejections), and `61/61` `libwarpcc` JIT + Python ctypes C-ABI checks.
+- **3-Platform Native CI (`macos-arm64`, `linux-arm64`, `linux-x86_64`):** `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror`, byte-identical `stage2 == stage3` self-host on all three targets, full compiler/runtime/plugin/OpenMP/`v0.3.3`/`v0.3.4`/`v0.3.5` suites (including `48/48` UDF attack rejections and ARM64 Linux LSE `ldadd` disassembly verification), and `61/61` `libwarpcc` JIT + Python ctypes C-ABI checks.

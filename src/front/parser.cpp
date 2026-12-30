@@ -150,10 +150,18 @@ Program Parser::run() {
         if constexpr (target_os_linux) {
             bind_wjit_rt("__warpcc_jit_thread_spawn", "__warpcc_jit_thread_spawn");
             bind_wjit_rt("__warpcc_jit_thread_exit", "__warpcc_jit_thread_exit");
+            if (arch_info.arch == Arch::A64 && !a64_lse && runtime_func("__ftl_detect_lse_auxv")) {
+                prog_.roots.push_back(rt("__ftl_detect_lse_auxv"));
+                drain_lazy();
+            }
         }
     } else if (parse_setup.shared) {
         if (hook(HookId::rt_shared_tls_get)) prog_.roots.push_back(rt(HookId::rt_shared_tls_get));
         if (runtime_func("__ftl_shared_fini")) prog_.roots.push_back(rt("__ftl_shared_fini"));
+        if constexpr (target_os_linux) {
+            if (arch_info.arch == Arch::A64 && !a64_lse && runtime_func("__ftl_detect_lse_auxv"))
+                prog_.roots.push_back(rt("__ftl_detect_lse_auxv"));
+        }
         drain_lazy();
     } else if constexpr (target_os_linux) {
         bool linux_dyn = parse_setup.dyn_linux

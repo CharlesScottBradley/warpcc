@@ -35,6 +35,8 @@
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <libkern/OSCacheControl.h>
+#elif defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
 #endif
 
 extern char** environ;
@@ -591,6 +593,12 @@ bool validate_wjit_blob(const uint8_t* blob, size_t blob_len, ValidatedWjit& v, 
         err = "WJIT blob arch/os mismatch for current host";
         return false;
     }
+#if defined(__linux__) && defined(__aarch64__)
+    if ((v.hdr.flags & WJIT_FLAG_A64_LSE) != 0u && (::getauxval(AT_HWCAP) & (1UL << 8)) == 0UL) {
+        err = "WJIT blob requires ARM64 LSE atomics not supported by host CPU";
+        return false;
+    }
+#endif
     if (v.hdr.code_size == 0 || v.hdr.code_size > (64u << 20) || v.hdr.rodata_size > (64u << 20)
         || v.hdr.data_size > (64u << 20) || v.hdr.bss_size > (256u << 20) || v.hdr.strtab_size == 0
         || v.hdr.strtab_size > (16u << 20) || v.hdr.n_imports > 65536u || v.hdr.n_exports > 65536u

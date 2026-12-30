@@ -2,6 +2,14 @@
 
 All notable `warpcc` and `libwarpcc` changes beyond upstream `rysana-os/ftlc` are documented here.
 
+## [0.3.5] - 2026-12-30
+
+### Native ARM64 Linux LSE Atomics in `WJIT0002` and `-shared`
+- **Root-Cause `-march=native` Fix on ARM64 (`src/driver/main.cpp`):** Gated the x86-64 `IsaState::apply()` flag parser behind `Ftl::target_is_x64` and handled `-mtune=` on ARM64 without resetting `Ftl::a64_lse`. Previously, `isa.apply("-march=native")` consumed `-march=native` before the ARM64 handler ran, leaving `Ftl::a64_lse == false` on ARM64 Linux even when `libwarpcc` passed `-march=native`.
+- **SIGILL-Safe `WJIT_FLAG_A64_LSE` Validation (`src/os/jit_blob.{h,cpp}`, `src/jit/warpcc_jit.cpp`):** Added backward-compatible `WJIT_FLAG_A64_LSE` (`1u << 3`) to `WjitHeader::flags` (unchanged 80-byte header and C ABI v1) and validated `getauxval(AT_HWCAP) & HWCAP_ATOMICS` inside `validate_wjit_blob()` on ARM64 Linux so cached LSE blobs fail closed on non-LSE ARMv8.0 CPUs.
+- **Portable ARM64 Linux `-shared` and `+nolse` Runtime LSE Detection (`src/rt/os/linux.c`, `src/front/parser.cpp`, `src/ir/inline.cpp`, `src/arch/a64/codegen.cpp`):** Added zero-libc `__ftl_detect_lse_auxv()` reading `/proc/self/auxv` via raw `openat`/`read`/`close` syscalls and wired it into `opts_.shared && !a64_lse` initialization so portable `.so` libraries and explicit `+nolse` `WJIT0002` blobs initialize `__ftl_lse` accurately on ARM64 Linux instead of staying stuck on LL/SC `ldxr`/`stxr`.
+- **Regression Suite (`tests_warpcc/test_v0_3_5_regressions.py`, `tests_warpcc/run_suite.cpp`):** Verified direct LSE `ldadd` emission (zero `ldxr`), `WJIT_FLAG_A64_LSE` stamping, `+nolse` override, portable `-shared` auxv init, and multi-threaded `libwarpcc` atomic stress across macOS ARM64, ARM64 Linux, and x86_64 Linux.
+
 ## [0.3.4] - 2026-12-30
 
 ### Upstream Alignment

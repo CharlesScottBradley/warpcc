@@ -30,6 +30,7 @@ enum WjitFlags : uint32_t {
     WJIT_FLAG_HAS_INIT = 1u << 0,
     WJIT_FLAG_HAS_FINI = 1u << 1,
     WJIT_FLAG_HAS_MOD_ID = 1u << 2,
+    WJIT_FLAG_A64_LSE = 1u << 3,
 };
 
 enum WjitImportFlags : uint32_t {

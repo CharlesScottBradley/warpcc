@@ -4621,6 +4621,13 @@ void Executable::begin(IR::Module& m) {
                 emit_call(s_->entry, hook);
             }
         }
+        if (!a64_lse) {
+            if (Function* lse_fn = find_function(m, "__ftl_detect_lse_auxv")) {
+                emit_call(s_->entry, lse_fn);
+                mov_addr(a, s_->entry.data, T0, lse_global, false, false);
+                a.ins(ldst_uimm(2, 0, false, X0, T0, 0));
+            }
+        }
         if (m.global_init) emit_call(s_->entry, m.global_init);
         a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
         a.ins(ret());

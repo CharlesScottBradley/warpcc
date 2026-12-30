@@ -2962,7 +2962,8 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
             || (m.shared
                 && (f == m.global_init || f->name == "__ftl_wjit_fini" || f->name == "__ftl_shared_fini"
                     || f->name == "__ftl_wjit_init_env" || f->name == "__ftl_wjit_tls_get"
-                    || f->name == "__ftl_shared_tls_get" || f->name == "__ftl_shared_tls_dtor"))
+                    || f->name == "__ftl_shared_tls_get" || f->name == "__ftl_shared_tls_dtor"
+                    || f->name == "__ftl_detect_lse_auxv"))
             || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal));
         if (f->reachable) work.push_back(f);
     }
