@@ -9,6 +9,7 @@ HOST_ARCH     := $(shell uname -m)
 ifeq ($(HOST_OS):$(HOST_ARCH),Darwin:arm64)
   HOST_TARGET := a64-macos
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_MACOS
+  HOST_CHAR_FLAG :=
   HOST_CXX    ?= clang++
   LIBJIT_SO   := build/libwarpcc.dylib
   LIBJIT_LD   := -dynamiclib -install_name @rpath/libwarpcc.dylib
@@ -16,6 +17,7 @@ ifeq ($(HOST_OS):$(HOST_ARCH),Darwin:arm64)
 else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:aarch64)
   HOST_TARGET := a64-linux
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char
+  HOST_CHAR_FLAG := -fsigned-char
   HOST_CXX    ?= g++
   LIBJIT_SO   := build/libwarpcc.so
   LIBJIT_LD   := -shared -Wl,-soname,libwarpcc.so -ldl
@@ -23,6 +25,7 @@ else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:aarch64)
 else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:arm64)
   HOST_TARGET := a64-linux
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char
+  HOST_CHAR_FLAG := -fsigned-char
   HOST_CXX    ?= g++
   LIBJIT_SO   := build/libwarpcc.so
   LIBJIT_LD   := -shared -Wl,-soname,libwarpcc.so -ldl
@@ -30,6 +33,7 @@ else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:arm64)
 else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:x86_64)
   HOST_TARGET := x64-linux
   HOST_DEFS   := -DFTL_ARCH_X64 -DFTL_OS_LINUX
+  HOST_CHAR_FLAG :=
   HOST_CXX    ?= g++
   LIBJIT_SO   := build/libwarpcc.so
   LIBJIT_LD   := -shared -Wl,-soname,libwarpcc.so -ldl
@@ -37,6 +41,7 @@ else ifeq ($(HOST_OS):$(HOST_ARCH),Linux:x86_64)
 else
   HOST_TARGET := a64-macos
   HOST_DEFS   := -DFTL_ARCH_A64 -DFTL_OS_MACOS
+  HOST_CHAR_FLAG :=
   HOST_CXX    ?= clang++
   LIBJIT_SO   := build/libwarpcc.dylib
   LIBJIT_LD   := -dynamiclib -install_name @rpath/libwarpcc.dylib
@@ -73,7 +78,7 @@ host: bootstrap mkembed
 		./build/warpcc $(FLAGS) $$memo $(PLUG_FLAGS) $(HOST_DEFS) -Isrc -Ibuild/gen/$(HOST_TARGET) src/unity.cpp -o build/warpcc; \
 	fi
 
-all: macos linux-a64 linux-x64 libjit
+all: host macos linux-a64 linux-x64 libjit
 
 libjit:
 	@mkdir -p build
@@ -104,27 +109,32 @@ mkembed: bootstrap
 	@mkdir -p build
 	$(BOOTSTRAP) $(TOOL_FLAGS) $(HOST_DEFS) src/tools/mkembed.cpp -o build/mkembed
 
-macos: mkembed
-	@mkdir -p build/gen/a64-macos
+ifeq ($(HOST_TARGET),a64-macos)
+macos: host
+else
+macos: host
+	@mkdir -p build/gen/a64-macos build/a64-macos
 	./build/mkembed src build/gen/a64-macos a64-macos
-	$(BOOTSTRAP) $(TOOL_FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_MACOS -Isrc -Ibuild/gen/a64-macos src/tools/mkimage.cpp -o build/mkimage-a64-macos
+	./build/warpcc $(TOOL_FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_A64 -DFTL_OS_MACOS -Isrc -Ibuild/gen/a64-macos src/tools/mkimage.cpp -o build/mkimage-a64-macos
 	./build/mkimage-a64-macos build/gen/a64-macos/libimage.bin build/gen/a64-macos/libimage_embed.cpp
-	$(BOOTSTRAP) $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_MACOS -Isrc -Ibuild/gen/a64-macos src/unity.cpp -o build/warpcc
+	./build/warpcc $(FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_A64 -DFTL_OS_MACOS -Isrc -Ibuild/gen/a64-macos src/unity.cpp -o build/cross-a64-macos
+	./build/cross-a64-macos $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_MACOS -Isrc -Ibuild/gen/a64-macos src/unity.cpp -o build/a64-macos/warpcc
+endif
 
 linux-a64: host
 	@mkdir -p build/gen/a64-linux build/a64-linux
 	./build/mkembed src build/gen/a64-linux a64-linux
-	./build/warpcc $(TOOL_FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/a64-linux src/tools/mkimage.cpp -o build/mkimage-a64-linux
+	./build/warpcc $(TOOL_FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_A64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/a64-linux src/tools/mkimage.cpp -o build/mkimage-a64-linux
 	./build/mkimage-a64-linux build/gen/a64-linux/libimage.bin build/gen/a64-linux/libimage_embed.cpp
-	./build/warpcc $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/a64-linux src/unity.cpp -o build/cross-a64-linux
+	./build/warpcc $(FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_A64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/a64-linux src/unity.cpp -o build/cross-a64-linux
 	./build/cross-a64-linux $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char -Isrc -Ibuild/gen/a64-linux src/unity.cpp -o build/a64-linux/warpcc
 
 linux-x64: host
 	@mkdir -p build/gen/x64-linux build/x64-linux
 	./build/mkembed src build/gen/x64-linux x64-linux
-	./build/warpcc $(TOOL_FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/tools/mkimage.cpp -o build/mkimage-x64-linux
+	./build/warpcc $(TOOL_FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/tools/mkimage.cpp -o build/mkimage-x64-linux
 	./build/mkimage-x64-linux build/gen/x64-linux/libimage.bin build/gen/x64-linux/libimage_embed.cpp
-	./build/warpcc $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/unity.cpp -o build/cross-x64-linux
+	./build/warpcc $(FLAGS) $(PLUG_FLAGS) $(HOST_CHAR_FLAG) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/unity.cpp -o build/cross-x64-linux
 	./build/cross-x64-linux $(FLAGS) $(PLUG_FLAGS) -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Ibuild/gen/x64-linux src/unity.cpp -o build/x64-linux/warpcc
 
 test-libjit: host libjit

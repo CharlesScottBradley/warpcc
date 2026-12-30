@@ -232,7 +232,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                return (r.kind == RelocKind::A64Call26 || r.kind == RelocKind::CallRel32) && r.func
                    && r.func->text_pos < 0 && target_host_function(r.func->name);
            });
-    if (img.shared || has_host_imp) return dyn_elf::write_dynamic_elf(path, img, m);
+    if (img.shared || has_host_imp || !m.host_exports.empty() || !m.host_data_exports.empty())
+        return dyn_elf::write_dynamic_elf(path, img, m);
 #endif
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);

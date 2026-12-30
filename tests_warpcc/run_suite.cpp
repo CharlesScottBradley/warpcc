@@ -78,6 +78,8 @@ int main(int argc, char** argv) {
                      + "p=os.path.join(tempfile.gettempdir(),'warpcc_st_io.json'); "
                      + "r=l.single_threaded_io_and_alloc(p.encode(), 10); assert r==42030, r; "
                      + "d=json.load(open(p)); assert d=={'tls':42,'sum':30}, d; os.remove(p); print('SINGLE_TLS_IO PASS')\""});
+    steps.push_back({"run_v0_3_2_regressions",
+                     "python3 tests_warpcc/test_v0_3_2_regressions.py " + cc});
 
     // --- Piece 2: External Shared-Library Linking ---
     steps.push_back({"build_zlib_link",
@@ -142,6 +144,7 @@ int main(int argc, char** argv) {
     steps.push_back({"diff_opt_a64_neon",
                      cc + " --diff-opt -std=c++23 tests_warpcc/test_a64_neon.cpp < /dev/null"});
 
+#if defined(__aarch64__) || defined(_M_ARM64)
     steps.push_back({"verify_a64_neon_asm",
                      "python3 -c \"import re, subprocess; d = subprocess.check_output(['"
                      + std::string(macos ? "otool', '-tv" : "objdump', '-d")
@@ -150,18 +153,21 @@ int main(int argc, char** argv) {
                      + "miss = [m for m in need if not re.search(r'\\t' + m + r'[.\\s]', d)]; "
                      + "assert not miss, f'missing NEON ops: {miss}'; "
                      + "print('A64_NEON_ASM PASS (upstream 0.5.0 NEON codegen verified)')\""});
+#endif
 
     steps.push_back({"build_a64_ccmp_O3",
                      cc + " -std=c++23 -O3 " + dbg_flag + "tests_warpcc/test_a64_ccmp.cpp -o tests_warpcc/test_a64_ccmp"});
     steps.push_back({"run_a64_ccmp_O3", "./tests_warpcc/test_a64_ccmp"});
     steps.push_back({"diff_opt_a64_ccmp",
                      cc + " --diff-opt -std=c++23 tests_warpcc/test_a64_ccmp.cpp < /dev/null"});
+#if defined(__aarch64__) || defined(_M_ARM64)
     steps.push_back({"verify_a64_ccmp_asm",
                      "python3 -c \"import re, subprocess; d = subprocess.check_output(['"
                      + std::string(macos ? "otool', '-tv" : "objdump', '-d")
                      + "', './tests_warpcc/test_a64_ccmp'], text=True); "
                      + "n = len(re.findall(r'\\tccmp\\s', d)); assert n >= 4, f'too few ccmp: {n}'; "
                      + "print(f'A64_CCMP_ASM PASS (ccmp count={n})')\""});
+#endif
 
     // --- Piece 6: FTLC Plugins Engine & WarpDB Plugins (10 built-in plugins) ---
     steps.push_back({"build_warpdb_plugins_test",

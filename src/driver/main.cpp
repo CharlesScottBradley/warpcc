@@ -276,6 +276,7 @@ struct Options {
     u8 pic = 0, pie = 0;
     bool reactor = false;
     bool shared = false;
+    bool export_dynamic = false;
     bool emit_jit_blob = false;
     bool no_plugins = false;
     bool no_host_includes = false;
@@ -1011,6 +1012,8 @@ Options parse_args(int argc, char** argv) {
                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
                 StringView tok = StringView(a).substr(at, e - at);
                 if (tok.starts_with("--export=")) o.exports.push_back(String(tok.substr(9)));
+                else if (tok == "-E" || tok == "-export-dynamic" || tok == "--export-dynamic" || tok == "-export_dynamic")
+                    o.export_dynamic = true;
                 else if (tok.starts_with("-soname=")) o.install_name = String(tok.substr(8));
                 else if (tok.starts_with("-install_name=")) o.install_name = String(tok.substr(14));
                 else if (tok.starts_with("-rpath=")) o.rpaths.push_back(String(tok.substr(7)));
@@ -1131,7 +1134,7 @@ Options parse_args(int argc, char** argv) {
         else if (Ftl::target_can_pie && (a == "-pie" || a == "-static-pie" || a == "-no-pie")) o.link.pie = a[1] != 'n';
         else if ((a == "-pie" || a == "-static-pie") && !Ftl::target_os_macos)
             note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
-        else if (a.starts_with("-g") || a == "-pipe" || a.starts_with("-pedantic") || a == "-m64" || a == "-rdynamic"
+        else if (a.starts_with("-g") || a == "-pipe" || a.starts_with("-pedantic") || a == "-m64"
                  || a == "-no-pie" || a.starts_with("-static"))
             continue;
         else if (a.starts_with("-x") && (a.size() > 2 || i + 1 < argc)) {
@@ -1278,6 +1281,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--param" && i + 1 < argc) ++i;
         else if (a.starts_with("--param=")) continue;
         else if (a == "-shared" || a == "-dynamiclib") o.shared = true;
+        else if (a == "-rdynamic") o.export_dynamic = true;
         else if (a == "--emit-jit-blob") o.emit_jit_blob = o.shared = true;
         else if (a == "--no-plugins") o.no_plugins = true, Ftl::Plugin::plugins_disabled = true;
         else if (a == "--no-host-includes") o.no_host_includes = true;
@@ -3451,19 +3455,22 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
     if constexpr (Ftl::target_has_host_names) {
-        auto exportable_shared = [](const Func* f) {
-            if (!f->body || f->runtime || f->lazy || f->dispatcher || f->implicit || f->va) return false;
-            if (f->attrs & Ftl::FnAttr::Internal) return false;
-            auto number = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
-            if (!(f->ty->base->kind == TypeKind::Void || number(f->ty->base))) return false;
-            if (!std::ranges::all_of(f->ty->params, number)) return false;
+        auto shared_export_skip_reason = [](const Func* f) -> const char* {
+            if (f->va) return "variadic functions cannot be exported";
+            auto scalar8 = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
+            if (!(f->ty->base->kind == TypeKind::Void || scalar8(f->ty->base)))
+                return "return type is not void or a scalar/pointer of at most 8 bytes";
+            if (!std::ranges::all_of(f->ty->params, scalar8))
+                return "parameter type is not a scalar/pointer of at most 8 bytes";
             if constexpr (Ftl::target_os_unix) {
                 for (const Type* t : f->ty->params)
-                    if (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func) return false;
+                    if (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func)
+                        return "function-pointer parameters cannot be exported";
                 for (int left[2] = {8, 8}; const Type* t : f->ty->params)
-                    if (Ftl::arch_info.arch == Ftl::Arch::A64 && --left[t->is_float()] < 0 && t->size < 8) return false;
+                    if (Ftl::arch_info.arch == Ftl::Arch::A64 && --left[t->is_float()] < 0 && t->size < 8)
+                        return "AArch64 stack-passed parameter is narrower than 8 bytes";
             }
-            return true;
+            return nullptr;
         };
         if (!opt.dyn_libs.empty()) {
             UnorderedMap<String, String> dyn_sym_to_lib;
@@ -3496,7 +3503,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 prog.host_names[f][1] = interner().intern(n) + 1;
             }
         }
-        if (opt.shared) {
+        if (opt.shared || (Ftl::target_os_unix && opt.export_dynamic)) {
             UnorderedSet<String> seen_exp;
             for (Func* f : prog.funcs) {
                 StringView n = interner().name(f->name);
@@ -3504,15 +3511,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (!(f->extern_c || f->c_linkage || !cxx)) continue;
                 if (!f->body || f->runtime || f->lazy || f->dispatcher || f->implicit || (f->attrs & Ftl::FnAttr::Internal))
                     continue;
-                if (!exportable_shared(f)) {
-                    if (f->extern_c && !Ftl::diag_no_warnings()) {
-                        Ftl::diag_driver_message(false, "shared/JIT export skipped for extern \"C\" function '"
-                                                            + String(n)
-                                                            + "': signature is not host-ABI exportable");
-                    }
+                if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
+                if (const char* why = shared_export_skip_reason(f)) {
+                    if (opt.shared && !opt.emit_jit_blob)
+                        warning(Warn::SharedExport, f->loc, "'{}' is not exported from the shared library: {}", n, why);
                     continue;
                 }
-                if (usize pos = n.rfind("::"); pos != StringView::npos) n.remove_prefix(pos + 2);
                 if (seen_exp.insert(String(n)).second) {
                     prog.host_names[f][2] = interner().intern(n) + 1;
                     if (!contains(prog.roots, f)) prog.roots.push_back(f);
@@ -3521,7 +3525,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             UnorderedSet<String> seen_data_exp;
             for (Var* v : prog.globals) {
                 if (!v || !v->global || v->tls || v->undefined || v->weak_undef || v->internal_linkage || !v->ty
-                    || !v->extern_c)
+                    || !(v->extern_c || !cxx))
                     continue;
                 StringView n = interner().name(v->name);
                 if (n.empty() || n.starts_with("__") || n.starts_with(".") || n.find_first_of("<> ") != StringView::npos)
@@ -3638,8 +3642,25 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.reactor = opt.reactor;
     mod.shared = opt.shared;
     mod.strip = opt.strip;
+    bool dyn_linux = false;
+    if constexpr (Ftl::target_os_unix) {
+        // Shared libraries (.so / .dylib) forward environment calls to the host process's libc/libSystem
+        // so changes made by the host or the library stay synchronized. Keep WJIT blobs closed-world.
+        if (mod.shared && !opt.emit_jit_blob) {
+            const String host_lib = Ftl::target_os_macos ? String("env") : String();
+            std::erase_if(mod.funcs, [&](IR::Function* f) {
+                if (!f->is_runtime || f->blocks.empty()
+                    || (f->name != "getenv" && f->name != "setenv" && f->name != "unsetenv" && f->name != "putenv"))
+                    return false;
+                f->blocks.clear();
+                f->undefined = true;
+                mod.host_imports[f] = {host_lib, f->name};
+                return true;
+            });
+        }
+    }
     if constexpr (Ftl::target_os_linux) {
-        bool dyn_linux = !mod.host_imports.empty();
+        dyn_linux = !mod.host_imports.empty() || !mod.host_exports.empty() || !mod.host_data_exports.empty();
         for (const IR::Function* f : mod.funcs) {
             if (dyn_linux) break;
             for (const IR::Block* b : f->blocks) {
@@ -3672,7 +3693,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
-    co.pie = opt.link.pie;
+    co.pie = opt.link.pie && !(Ftl::target_os_linux && dyn_linux && !opt.shared);
     co.shared = opt.shared;
     co.install_name = opt.install_name;
     co.rpaths = opt.rpaths;

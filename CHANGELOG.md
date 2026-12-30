@@ -2,6 +2,21 @@
 
 All notable `warpcc` and `libwarpcc` changes beyond upstream `rysana-os/ftlc` are documented here.
 
+## [0.3.2] - 2026-12-30
+
+### Fixed
+- **x86-64 `-shared` jump tables (`#1`):** Removed the stale `!mod_.shared` guards in `src/arch/x64/codegen.cpp` (`form_switches` and `find_jump_tables`) so x86-64 shared libraries and WJIT modules emit FTLC 0.5.5's zero-relocation PC-relative jump tables (`lea table(%rip)` + relative offset table + indirect `jmp`) instead of falling back to compare/branch trees.
+- **Linux `-rdynamic` / `-Wl,-E` / `-Wl,--export-dynamic` (`#2`):** Stopped ignoring `-rdynamic`, added `-Wl,-E` / `-Wl,--export-dynamic` / `-Wl,-export-dynamic` parsing, enabled automatic function and C/C++ `extern "C"` global data export into `.dynsym` for dynamic executables (including executables with zero direct host imports), and guarded `co.pie` when emitting Linux dynamic executables so `-pie -rdynamic` never hits static-PIE relocation conflicts.
+- **Shared library host environment synchronization (`#3`):** Forwarded `getenv`, `setenv`, `unsetenv`, and `putenv` in non-WJIT shared libraries (`-shared` / `-dynamiclib`) directly to the host process (`libc` on Linux without emitting an empty `DT_NEEDED`, and `libSystem.B.dylib` on macOS) so runtime host environment updates (including `OMP_NUM_THREADS`) and library environment mutations stay synchronized, while keeping closed-world `libwarpcc` WJIT blobs isolated.
+- **x86-64 dynamic ELF `ImageMark::Base` relocation:** Implemented `ImageMark::Base` patching in `src/os/linux/elf_dyn.h`, fixing an internal compiler error on x86-64 `-shared` libraries using shared symbol bases.
+- **x86-64 6+ integer-argument `dlsym` function-pointer calls:** Lowered `__ftl_fnptr_raw` calls on non-Windows x86-64 directly in `src/arch/x64/codegen.cpp` (`Op::Call`) using `%rax` plus full SysV register and stack argument lowering, fixing 7- and 8-argument `dlsym` calls (such as `test_hardened_dlopen`'s `sum7`) that previously returned `0` on x86-64 Linux.
+- **Cross-arch `Makefile` and test suite portability:** Fixed `Makefile` `all` target on ARM64 Linux (`-fsigned-char` host builds) and gated ARM64-specific disassembly checks in `tests_warpcc/run_suite.cpp` to AArch64 hosts.
+
+### Added
+- **`-Wshared-export` warning group (`#3`):** Replaced the unsuppressible raw driver message with `Warn::SharedExport` (`-Wshared-export`, default on, suppressible with `-Wno-shared-export`, promoted by `-Werror`) reporting source location and the specific ABI reason each skipped `extern "C"` or C function was not exported from `-shared`.
+- Cross-platform regression suite `tests_warpcc/test_v0_3_2_regressions.py` covering 128-case `-shared` jump tables, Linux `-rdynamic` / `-Wl,-E` / `-Wl,--export-dynamic`, `-Wshared-export` behavior, live host/shared-lib environment sync (including `OMP_NUM_THREADS`), and 8-int / mixed-float `dlsym` calls.
+- Native 3-platform GitHub Actions CI (`.github/workflows/ci.yml`) and prebuilt release pipeline (`.github/workflows/release.yml`) across Apple Silicon macOS, ARM64 Linux, and x86-64 Linux.
+
 ## [0.3.1] - 2026-12-29
 
 ### Fixed

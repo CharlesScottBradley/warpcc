@@ -586,7 +586,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     fatal("internal: x64: a float Select the -O0 fixup walk did not see in {}", f_.name);
 #endif
         if (f_.float_selects) lower_float_selects();
-        if (opt_ && !mod_.shared) form_switches(f_);
+        if (opt_) form_switches(f_);
         if (opt_ && f_.profiled && tighten_switches(mod_, f_)) eliminate_dead_code(f_);
         if (opt_ && (f_.profiled || mod_.switch_hints)) peel_hot_cases(f_);
         remove_unreachable(f_);
@@ -1170,7 +1170,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
         fold_tls_addresses();
         compute_positions();
-        if (opt_ && !mod_.shared) find_jump_tables();
+        if (opt_) find_jump_tables();
         compute_scratch_points();
         vec_loads_.clear();
         build_intervals(compute_live_out());
@@ -1897,10 +1897,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return true;
     }
 
+    static bool is_raw_ind_call(const Inst* c) {
+        return !target_os_windows && c->op == Op::Call && c->callee && c->callee->is_runtime
+            && c->callee->name == "__ftl_fnptr_raw" && !c->ops.empty();
+    }
     static bool has_stack_args(const Inst* call) {
-        if (call->ops.size() <= 6) return false;
+        usize start = is_raw_ind_call(call) ? 1 : 0;
+        if (call->ops.size() - start <= 6) return false;
         int gi = 0, fi = 0;
-        for (const Inst* o : call->ops) ++(sse_arg(o->ty) ? fi : gi);
+        for (usize k = start; k < call->ops.size(); ++k) ++(sse_arg(call->ops[k]->ty) ? fi : gi);
         return gi > 6 || fi > 8;
     }
     void compute_scratch_points() {
@@ -1959,7 +1964,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (owns_rax(i)) m |= rax;
             if (m) {
                 scratch_points_.push_back({pos_[i->id], m});
-                u32 am = i->op != Op::Call ? m : has_stack_args(i) ? rax | r11 : 0;
+                u32 am = i->op != Op::Call ? m : (has_stack_args(i) || is_raw_ind_call(i)) ? rax | r11 : 0;
                 if (am) {
                     alloc_scratch_.push_back({pos_[i->id], exempt.first, am, exempt.second});
                 }
@@ -2098,7 +2103,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         if (i->op == Op::Call) {
             int gi = 0, fi = 0;
-            for (Inst* o : i->ops) {
+            usize start = 0;
+            if (is_raw_ind_call(i)) {
+                if (!skip_[i->ops[0]->id] && intervals_[i->ops[0]->id].fixed_hint < 0)
+                    intervals_[i->ops[0]->id].fixed_hint = i8(RAX);
+                start = 1;
+            }
+            for (usize k = start; k < i->ops.size(); ++k) {
+                Inst* o = i->ops[k];
                 i32 r = next_arg_reg(sse_arg(o->ty), gi, fi);
                 if (r >= 0 && !skip_[o->id] && intervals_[o->id].fixed_hint < 0)
                     intervals_[o->id].fixed_hint = i8(r);
@@ -5243,7 +5255,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static inline const ThinVec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
-        if ((!opt_ && !o0_tail(c)) || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
+        if ((!opt_ && !o0_tail(c)) || c->op != Op::Call || !c->callee || has_stack_args(c) || is_raw_ind_call(c))
+            return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -6857,8 +6870,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
         RegMask m = 0;
         if (c->op == Op::Call) {
             int gi = 0, fi = 0;
-            for (const Inst* o : c->ops)
-                if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) m |= RegMask{1} << r;
+            usize start = 0;
+            if (is_raw_ind_call(c)) {
+                m |= RegMask{1} << RAX;
+                start = 1;
+            }
+            for (usize k = start; k < c->ops.size(); ++k)
+                if (Reg r = next_arg_reg(sse_arg(c->ops[k]->ty), gi, fi); r != NoReg) m |= RegMask{1} << r;
         } else if (c->op == Op::Syscall && !is_inline_atomic_op(c)) {
             for (usize k = 0; k < c->ops.size() && k < std::size(syscall_regs); ++k) m |= RegMask{1} << syscall_regs[k];
         }
@@ -7922,12 +7940,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     return;
                 }
                 save_before_call(i);
+                const bool raw_ind = is_raw_ind_call(i);
                 Vec<Move> moves = std::move(call_moves_);
                 moves.clear();
                 moves.reserve(i->ops.size());
                 Vec<Inst*> stack_args;
                 int gi = 0, fi = 0;
-                for (Inst* o : i->ops) {
+                usize arg_start = 0;
+                if (raw_ind) {
+                    moves.push_back({RAX, i->ops[0]});
+                    arg_start = 1;
+                }
+                for (usize k = arg_start; k < i->ops.size(); ++k) {
+                    Inst* o = i->ops[k];
                     if (Reg r = next_arg_reg(sse_arg(o->ty), gi, fi); r != NoReg) moves.push_back({r, o});
                     else stack_args.push_back(o);
                 }
@@ -7953,7 +7978,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 call_moves_ = std::move(moves);
                 release_tmps();
                 leave_avx();
-                if (!table.empty()) {
+                if (raw_ind) {
+                    // Guarded direct SysV indirect call via %rax (supports arbitrary register + stack args):
+                    // cmpq $0x10000, %rax; jb +4; callq *%rax; jmp +8; xor %eax,%eax; xor %edx,%edx; pxor %xmm0,%xmm0
+                    for (u8 b : {0x48, 0x3D, 0x00, 0x00, 0x01, 0x00, 0x72, 0x04, 0xFF, 0xD0,
+                                 0xEB, 0x08, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0})
+                        a_.byte(b);
+                } else if (!table.empty()) {
                     if (bound) {
                         a_.alu_ri(Alu::Cmp, id, i32(table.size()), true);
                         a_.byte(0x72), a_.byte(7);

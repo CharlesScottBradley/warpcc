@@ -1,0 +1,91 @@
+name: warpcc CI
+
+on:
+  push:
+    branches: [main, warpcc-main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warpcc-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+            test_target: test-macos
+            self_defs: "-DFTL_ARCH_A64 -DFTL_OS_MACOS"
+            gen_dir: a64-macos
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            test_target: test-linux
+            self_defs: "-DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char"
+            gen_dir: a64-linux
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            test_target: test-linux
+            self_defs: "-DFTL_ARCH_X64 -DFTL_OS_LINUX"
+            gen_dir: x64-linux
+
+    steps:
+      - name: Checkout warpcc
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install Linux build and test dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential zlib1g-dev curl python3 binutils
+
+      - name: Build warpcc and libwarpcc
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          make -j"${NPROC}" host libjit
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            make -j"${NPROC}" all
+          fi
+
+      - name: Run full compiler, shared-library, OpenMP, and v0.3.2 regression suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ${{ matrix.test_target }}
+
+      - name: Run libwarpcc W^X JIT C++ and Python ctypes suites
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          make test-libjit
+
+      - name: Verify byte-identical stage2 == stage3 self-host
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/warpcc_s2 /tmp/warpcc_s3
+          mkdir -p /tmp/warpcc_s2 /tmp/warpcc_s3
+          FLAGS="-std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter -Werror -DFTLC_PLUGINS -Iplugins ${{ matrix.self_defs }} -Isrc -Ibuild/gen/${{ matrix.gen_dir }}"
+          ./build/warpcc ${FLAGS} src/unity.cpp -o /tmp/warpcc_s2/warpcc
+          /tmp/warpcc_s2/warpcc ${FLAGS} src/unity.cpp -o /tmp/warpcc_s3/warpcc
+          cmp /tmp/warpcc_s2/warpcc /tmp/warpcc_s3/warpcc
+          echo "SELF_HOST_EXACT_MATCH (${{ matrix.name }})"
+          rm -rf /tmp/warpcc_s2 /tmp/warpcc_s3

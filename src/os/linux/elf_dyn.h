@@ -61,7 +61,7 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
                     String sym = it != m.host_imports.end()
                         ? it->second.second
                         : r.func->name.substr(target_host_prefixes[0].prefix.size());
-                    if (!contains(needed_libs, lib)) needed_libs.push_back(lib);
+                    if (!lib.empty() && !contains(needed_libs, lib)) needed_libs.push_back(lib);
                     imports.push_back({std::move(lib), std::move(sym)});
                 }
             }
@@ -633,7 +633,15 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
                 patch_i32(r.at, r.func->table_pos - i64(r.at + 4), "text");
                 break;
             case RelocKind::ImageMark:
-                fatal("internal: static-pie ImageMark relocation in dynamic ELF");
+                if (r.index != i32(ImageMark::Base))
+                    fatal("internal: static-pie ImageMark relocation in dynamic ELF");
+                if (is_a64) {
+                    patch_a64_adrp(img.code + r.at, text_addr + r.at, image_base);
+                    patch_or(r.at + 4, u32(image_base & 0xfffu) << 10);
+                } else {
+                    patch_i32(r.at, i64(image_base) - i64(text_addr + r.at + 4), "image");
+                }
+                break;
         }
     }
 

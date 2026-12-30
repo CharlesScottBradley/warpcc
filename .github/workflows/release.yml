@@ -1,177 +1,195 @@
-# Builds and publishes the pushed commit. The previous release's compiler builds FTLC from src/ (g++ when there is
-# none or it fails); FTLC must then build itself to the same bytes and match every SHA-256 in checksums.txt.
-name: release
+name: warpcc Release
+
 on:
   push:
-    branches: [master]
+    tags:
+      - "v*"
   workflow_dispatch:
-permissions: {}
-concurrency: {group: release, queue: max}
+    inputs:
+      tag:
+        description: "Release tag to package (e.g. v0.3.2)"
+        required: true
+      draft:
+        description: "Create or update as draft release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warpcc-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
-  # The version, and whether it is already published (then there is nothing to do). A draft does not count: a
-  # create that failed midway leaves one, and the release job replaces it.
-  check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      released: ${{ steps.released.outputs.released }}
+  build-assets:
+    name: package (${{ matrix.os_arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            os_arch: darwin-arm64
+            lib_ext: dylib
+            test_target: test-macos
+            self_defs: "-DFTL_ARCH_A64 -DFTL_OS_MACOS"
+            gen_dir: a64-macos
+          - os: ubuntu-24.04-arm
+            os_arch: linux-aarch64
+            lib_ext: so
+            test_target: test-linux
+            self_defs: "-DFTL_ARCH_A64 -DFTL_OS_LINUX -fsigned-char"
+            gen_dir: a64-linux
+          - os: ubuntu-24.04
+            os_arch: linux-x86_64
+            lib_ext: so
+            test_target: test-linux
+            self_defs: "-DFTL_ARCH_X64 -DFTL_OS_LINUX"
+            gen_dir: x64-linux
+
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout warpcc
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          persist-credentials: false
-      - name: Version
-        id: version
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
         run: |
-          version=$(sed -n 's/.*ftlc_public_version = "\([^"]*\)".*/\1/p' src/version.h)
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Released already?
-        id: released
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          draft=$(gh release view "$VERSION" --json isDraft --jq .isDraft 2> /dev/null || true)
-          if [ "$draft" = false ]; then
-            echo "::notice::FTLC $VERSION is already released: nothing to do (bump src/version.h)"
-            echo "released=true" >> "$GITHUB_OUTPUT"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
           else
-            echo "released=false" >> "$GITHUB_OUTPUT"
+            TAG="${GITHUB_REF_NAME}"
           fi
-  release:
-    needs: check
-    if: needs.check.outputs.released != 'true'
-    # A larger runner shows the compiler's own parallelism: set the repository variable RELEASE_RUNNER to its label.
-    runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build and test dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential zlib1g-dev curl python3 binutils
+
+      - name: Build, test, and verify byte-identical self-host
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          NPROC="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          make -j"${NPROC}" host libjit
+          make ${{ matrix.test_target }}
+          make test-libjit
+
+          rm -rf /tmp/warpcc_s2 /tmp/warpcc_s3
+          mkdir -p /tmp/warpcc_s2 /tmp/warpcc_s3
+          FLAGS="-std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter -Werror -DFTLC_PLUGINS -Iplugins ${{ matrix.self_defs }} -Isrc -Ibuild/gen/${{ matrix.gen_dir }}"
+          ./build/warpcc ${FLAGS} src/unity.cpp -o /tmp/warpcc_s2/warpcc
+          /tmp/warpcc_s2/warpcc ${FLAGS} src/unity.cpp -o /tmp/warpcc_s3/warpcc
+          cmp /tmp/warpcc_s2/warpcc /tmp/warpcc_s3/warpcc
+          rm -rf /tmp/warpcc_s2 /tmp/warpcc_s3
+
+      - name: Package self-contained release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NAME="warpcc-${TAG}-${{ matrix.os_arch }}"
+          STAGE="release-dist/${NAME}"
+          rm -rf release-dist
+          mkdir -p "${STAGE}/bin" "${STAGE}/lib" "${STAGE}/include"
+          install -m 755 build/warpcc "${STAGE}/bin/warpcc"
+          install -m 755 "build/libwarpcc.${{ matrix.lib_ext }}" "${STAGE}/lib/libwarpcc.${{ matrix.lib_ext }}"
+          install -m 644 build/libwarpcc.a "${STAGE}/lib/libwarpcc.a"
+          install -m 644 include/warpcc_jit.h "${STAGE}/include/warpcc_jit.h"
+          install -m 644 LICENSE "${STAGE}/LICENSE"
+          install -m 644 readme.md "${STAGE}/README.md"
+          install -m 644 WARPCC.md "${STAGE}/WARPCC.md"
+          tar -czf "release-dist/${NAME}.tar.gz" -C release-dist "${NAME}"
+          rm -rf "${STAGE}"
+          ls -lh release-dist/
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: warpcc-${{ matrix.os_arch }}
+          path: release-dist/*.tar.gz
+          retention-days: 7
+
+  publish-release:
+    name: publish-release
+    needs: build-assets
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-    env:
-      FLAGS: -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout warpcc
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          persist-credentials: false
-      - name: Version
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
         run: |
-          version=$(sed -n 's/.*ftlc_public_version = "\([^"]*\)".*/\1/p' src/version.h)
-          test -n "$version"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Seed (the previous release's compiler)
-        id: seed
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download platform archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          path: seed
-          key: ftlc-${{ env.VERSION }}
-          restore-keys: ftlc-
-      # The tools and stage 1 are built by the seed, else by g++-14 (a tool goes to a temporary name first).
-      - name: Generated sources
+          pattern: warpcc-*
+          path: assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
         run: |
-          mkdir -p build/gen
-          if ! { test -x seed/ftlc && seed/ftlc -std=c++23 -O3 src/tools/mkembed.cpp -o build/mkembed.new; }; then
-            g++-14 -std=c++23 -O2 src/tools/mkembed.cpp -o build/mkembed.new
-          fi
-          mv build/mkembed.new build/mkembed
-          build/mkembed src build/gen
-          if ! { test -x seed/ftlc && seed/ftlc -std=c++23 -O3 -Isrc -Ibuild/gen src/tools/mkimage.cpp -o build/mkimage.new; }; then
-            g++-14 -std=c++23 -O1 -Isrc -Ibuild/gen src/tools/mkimage.cpp -o build/mkimage.new
-          fi
-          mv build/mkimage.new build/mkimage
-          build/mkimage build/gen/libimage.bin build/gen/libimage_embed.cpp
-      - name: Stage 1
-        run: |
-          if ! { test -x seed/ftlc && seed/ftlc $FLAGS -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage1; }; then
-            g++-14 -std=c++23 -O0 -w -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage0
-            build/stage0 $FLAGS -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage1
-          fi
-      # Stage 1 compiles src/tools/train/ at -O0 and -O3 and records the runtime's code; stages 2 and 3 carry it.
-      - name: Runtime memo
-        run: |
-          rm -rf build/rtmemo && mkdir -p build/rtmemo && n=0
-          for f in src/tools/train/*.c src/tools/train/*.cpp; do
-            for o in -O0 -O3; do
-              n=$((n + 1)) && mkdir -p "build/rtmemo/$n"
-              (cd build/rtmemo && FTLC_RTMEMO_RECORD="$PWD/$n" FTLC_NOCACHE=1 ../stage1 $o "../../$f" -o /dev/null)
-            done
-          done
-          build/mkembed --rtmemo build/rtmemo build/gen
-          echo "MEMO=-DFTLC_RTMEMO_IMAGE=$(sha256sum build/gen/rtmemo.inc | cut -c1-64)" >> "$GITHUB_ENV"
-      - name: Stages 2 and 3 (same bytes)
-        run: |
-          start=$(date +%s.%N)
-          build/stage1 $FLAGS $MEMO -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage2
-          echo "SELF_SECONDS=$(date +%s.%N | awk -v s="$start" '{ printf "%.1f", $1 - s }')" >> "$GITHUB_ENV"
-          build/stage2 $FLAGS $MEMO -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage3
-          cmp build/stage2 build/stage3
-      - name: Binaries
-        run: |
-          mkdir -p dist
-          while read -r sum name; do
-            name=${name#\*} target=${name#ftlc-} target=${target%.exe} target=${target%.wasm}
-            if [ "$target" = x64-linux ]; then cp build/stage2 "dist/$name"; continue; fi
-            arch=${target%%-*} os=${target#*-} gen=build/gen/$target
-            defines="-DFTL_ARCH_${arch^^} -DFTL_OS_${os^^}"
-            build/mkembed src "$gen" "$target"
-            build/stage2 $FLAGS $defines -Isrc -I"$gen" src/tools/mkimage.cpp -o "build/mkimage-$target"
-            "build/mkimage-$target" "$gen/libimage.bin" "$gen/libimage_embed.cpp"
-            build/stage2 $FLAGS $defines -Isrc -I"$gen" src/unity.cpp -static -o "build/cross-$target"
-            mkdir -p "build/$target"
-            case "$target" in  # (flags a hosted build needs: docs/build.md)
-              a64-linux) hosted=-fsigned-char ;;  # (FTLC assumes a signed plain char)
-              wasm64-wasi | wasm32-wasi) hosted=-Wno-unused-function ;;
-              *) hosted= ;;
-            esac
-            "build/cross-$target" $FLAGS $hosted $defines -Isrc -I"$gen" src/unity.cpp -o "build/$target/ftlc"
-            cp "build/$target/ftlc" "dist/$name"
-          done < checksums.txt
-      # dist/ holds exactly the files checksums.txt names, each non-empty and with its SHA-256.
-      - name: Checksums
-        run: |
-          while read -r sum name; do test -s "dist/${name#\*}"; done < checksums.txt
-          test "$(ls dist | LC_ALL=C sort)" = "$(sed 's/^[0-9a-f]* \*\{0,1\} *//' checksums.txt | LC_ALL=C sort)"
-          cd dist && diff <(sha256sum * | sort -k 2) <(sed 's/ \*/  /' ../checksums.txt | sort -k 2)
-      - name: Summary
-        run: |
-          echo "FTLC $VERSION compiled itself at -O3 in $SELF_SECONDS s on $(nproc) cores; stages 2 and 3 are the same bytes." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-      # For the site: one line, the version as the binary prints it (and as src/version.h has it).
-      - name: latest.txt
-        run: |
-          printed=$(build/stage2 --version | sed -n '1s/^ftlc \([^ ]*\) (.*)$/\1/p')
-          test "$printed" = "$VERSION"
-          echo "$printed" > latest.txt
-      # A leftover draft of this version is deleted first; a published release is never touched. A version with a
-      # "-" is marked pre-release once a stable release exists, so it never becomes the latest over a stable one.
-      - name: Publish
-        if: github.ref_name == github.event.repository.default_branch
+          set -euo pipefail
+          cd assets
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          draft=$(gh release view "$VERSION" --json isDraft --jq .isDraft 2> /dev/null || true)
-          if [ "$draft" = false ]; then
-            echo "::notice::FTLC $VERSION is already released: not published again"
-            exit 0
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NOTES_FILE="/tmp/release_notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          # warpcc ${TAG}
+
+          Independent MIT-licensed fork of Rysana's FTLC (`0.5.5`) adding the `libwarpcc` in-process W^X C23/C++23 JIT library, pure-PIC shared libraries (`-shared` / `-dynamiclib`), `-rdynamic` executable symbol exports, external dynamic linking (`-l` / `-framework`), native OpenMP 4.5 (`-fopenmp`), and 10 built-in compile-time plugins.
+
+          ## Prebuilt Archives
+          - `warpcc-${TAG}-darwin-arm64.tar.gz` (Apple Silicon macOS)
+          - `warpcc-${TAG}-linux-aarch64.tar.gz` (ARM64 Linux)
+          - `warpcc-${TAG}-linux-x86_64.tar.gz` (x86-64 Linux)
+          - `SHA256SUMS.txt`
+
+          Each archive includes `bin/warpcc`, `lib/libwarpcc.{dylib,so}`, `lib/libwarpcc.a`, `include/warpcc_jit.h`, `LICENSE`, `README.md`, and `WARPCC.md`.
+
+          See `CHANGELOG.md` for full release details.
+          EOF
+
+          DRAFT_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.draft }}" = "true" ]; then
+            DRAFT_FLAG="--draft"
           fi
-          if [ "$draft" = true ]; then gh release delete "$VERSION" --yes; fi
-          pre=
-          if [[ $VERSION == *-* ]]; then
-            stable=$(gh release list --limit 1000 --json isPrerelease,isDraft \
-              --jq '[.[] | select(.isPrerelease == false and .isDraft == false)] | length')
-            if [ "$stable" -gt 0 ]; then pre=--prerelease; fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" assets/* --title "warpcc ${TAG}" --notes-file "$NOTES_FILE" ${DRAFT_FLAG}
           fi
-          gh release create "$VERSION" dist/* checksums.txt latest.txt LICENSE docs/apache-2.0.txt --target "$GITHUB_SHA" \
-            --title "FTLC $VERSION" $pre \
-            --notes "Install: \`curl -fsSL https://ftlc.sh | bash\`. News: https://rysana.com/ftlc/news. Licenses: LICENSE, apache-2.0.txt (third-party parts of the runtime)."
-      - name: Seed for the next release
-        if: steps.seed.outputs.cache-hit != 'true'
-        run: mkdir -p seed && cp build/stage2 seed/ftlc
-      - name: Cache the seed
-        if: steps.seed.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: seed
-          key: ftlc-${{ env.VERSION }}
