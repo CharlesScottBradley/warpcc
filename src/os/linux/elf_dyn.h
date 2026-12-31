@@ -69,6 +69,7 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
         }
         if (r.kind == RelocKind::Abs32 || r.kind == RelocKind::Rel32 || r.kind == RelocKind::TpOff32
             || r.kind == RelocKind::A64MovAbs32 || r.kind == RelocKind::A64MovTpOff32
+            || r.kind == RelocKind::A64Adr21 || r.kind == RelocKind::A64Literal19
             || r.kind == RelocKind::A64AdrPage21 || r.kind == RelocKind::A64Lo12
             || r.kind == RelocKind::ImageOff32 || r.kind == RelocKind::A64TpSub12) {
             mark_live(r.is_string, r.index);
@@ -558,6 +559,15 @@ inline void write_dynamic_elf(const char* path, LinkImage& img, IR::Module& m) {
                 u32 v = r.kind == RelocKind::A64MovTpOff32 ? u32(addr - tcb_addr) : u32(addr);
                 patch_or(r.at, (v & 0xffffu) << 5);
                 patch_or(r.at + 4, (v >> 16) << 5);
+                break;
+            }
+            case RelocKind::A64Adr21:
+            case RelocKind::A64Literal19: {
+                u64 addr = (r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend);
+                i64 off = i64(addr) - i64(text_addr + r.at);
+                if (off >= (i64{1} << 20) || off < -(i64{1} << 20)) fatal("internal: data too far for adr");
+                if (r.kind == RelocKind::A64Literal19 && (off & 3)) fatal("internal: a misaligned literal");
+                patch_or(r.at, u32(off & 3) << 29 | (u32(off >> 2) & 0x7FFFFu) << 5);
                 break;
             }
             case RelocKind::A64AdrPage21:

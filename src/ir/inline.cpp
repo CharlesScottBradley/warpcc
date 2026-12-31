@@ -1932,7 +1932,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             if (!vector_only && f->is_runtime)
                 for (const Inst* i : insts_of(*f))
                     if (i->op == Op::Call && is_strlen(i->callee) && i->ops.size() == 1
-                        && i->ops[0]->op == Op::Arg)
+                        && i->ops[0]->op == Op::Arg && may_copy_body(*i->callee))
                         extra += size_of[id(i->callee)];
             return extra;
         };
@@ -2866,7 +2866,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             const Function* g = c->callee;
             if (!g || !g->is_runtime || g->blocks.empty()) return false;
             bool arg = any_of(c->ops, [](const Inst* o) { return o->op == Op::Arg; });
-            if (is_strlen(g)) return c->ops.size() == 1 && arg;
+            if (is_strlen(g)) return may_copy_body(*g) && c->ops.size() == 1 && arg;
             return arg && !lowers_with_literal(m, c)
                 && (g->name == "strcmp" || g->name == "strncmp" || g->name == "strcpy" || g->name == "stpcpy");
         };
@@ -2964,6 +2964,7 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
                     || f->name == "__ftl_wjit_init_env" || f->name == "__ftl_wjit_tls_get"
                     || f->name == "__ftl_shared_tls_get" || f->name == "__ftl_shared_tls_dtor"
                     || f->name == "__ftl_detect_lse_auxv"))
+            || (glibc_bridge && f->name == "__ftl_glibc_bridge_start")
             || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal));
         if (f->reachable) work.push_back(f);
     }
@@ -2973,6 +2974,7 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+    for (const auto& [address, f] : m.callbacks) visit(f);
   again:
     while (!work.empty()) {
         Function* f = take_back(work);

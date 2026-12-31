@@ -1,31 +1,32 @@
 # warpcc
 
-`warpcc` is an independent MIT-licensed fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.7`) that keeps FTLC's native C23/C++23 frontend, optimizer, and backends intact while adding four orthogonal subsystems:
+`warpcc` is an independent MIT-licensed fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.10`) that keeps FTLC's native C23/C++23 frontend, optimizer, and backends intact while adding four orthogonal subsystems:
 
 - **`libwarpcc` v0.3 (zero-disk C23/C++23 JIT library):** Streams compact relocatable `WJIT0002` machine-code blobs over pipes from a multi-worker `--jit-server` zygote pool directly into sanctioned W^X memory (`MAP_JIT` on Apple Silicon macOS, `mmap`/`mprotect` on Linux) behind a pure C ABI ([include/warpcc_jit.h](include/warpcc_jit.h)). Preloads the `kind == 0` runtime `libimage` snapshot once before `fork()`, keeps a 1-deep standby pre-forked child parked for zero critical-path fork latency, supports pure C23 (`WARPCC_LANG_C23`) alongside C++23 (`WARPCC_LANG_CXX23`), and emits WJIT runtime roots (`__ftl_wjit_tls_get`, `__ftl_wjit_init_env`, `__ftl_wjit_fini`) strictly on demand. On Apple Silicon M5 Max, zero-header cold compile finishes in `1.16 ms` median for C23 `-O3` (`0.96 ms` at `-O0`), `1.31 ms` for C++23 `-O3`, `1.41 ms` across 100 full compile/load/call cycles (`69.8x` faster than subprocess compilation), and `4.3 us` on cached blob reload. On ARM64 Linux (20 cores), zero-header cold compile finishes in `2.33 ms` median for C23 `-O3` (`2.06 ms` at `-O0`) and `2.67 ms` for C++23 `-O3`.
 - **Pure-PIC shared libraries and dynamic linking:** `-shared` / `-dynamiclib` Mach-O `.dylib` (including `FAT_MAGIC_64` and `> 4 KiB` header tables) and ELF `.so` emission with PC-relative jump tables, host environment synchronization (`getenv`/`setenv`/`unsetenv`/`putenv`), `-Wshared-export` diagnostics, `-rdynamic` / `-Wl,--export-dynamic` executable exports, real `dlopen`/`dlsym`/`dladdr`, and direct `-lfoo` / `-framework` linking without an external linker.
 - **Native OpenMP 4.5 (`-fopenmp`):** Token-stream C++23 rewriter with lock-free hardware `#pragma omp atomic`, strict canonical loop checks, exception-safe regions, and an embedded futex/ulock thread pool with clean `dlclose` teardown.
-- **10 built-in compile-time plugins (`-DFTLC_PLUGINS`):** All 8 upstream FTLC `0.5.7` MIT plugins (`csv`, `json`, `layout`, `re`, `si`, `soa`, `sql`, `toml`) plus WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` compile-time capability gate (AST + IR verifier, `48/48` adversarial vectors blocked) and `warpdb_schema` validator.
+- **10 built-in compile-time plugins (`-DFTLC_PLUGINS`):** All 8 upstream FTLC `0.5.10` MIT plugins (`csv`, `json`, `layout`, `re`, `si`, `soa`, `sql`, `toml`) plus WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` compile-time capability gate (AST + IR verifier, `48/48` adversarial vectors blocked) and `warpdb_schema` validator.
 
 ## Build and Test
 
 ```sh
-make              # auto-bootstraps verified FTLC 0.5.7 if needed and builds build/warpcc
+make              # auto-bootstraps verified FTLC 0.5.10 if needed and builds build/warpcc
 make libjit       # builds build/libwarpcc.{dylib,so} and build/libwarpcc.a
 make all          # builds a64-macos, a64-linux, x64-linux, and libjit with 0 warnings
+make ftl-ts       # optional: builds upstream FTL TS (ts/) into build/ftl-ts using build/warpcc
 make sync-ftlc    # downloads and SHA-256-verifies stock FTLC matching src/version.h into ~/.ftlc/bin/ftlc
 make install-local # installs warpcc, libwarpcc, and warpcc_jit.h into ~/.ftlc
 make test-libjit  # runs the 61-check C++ JIT suite and Python ctypes C-ABI check
-make test-macos   # runs the 59-check macOS compiler and runtime suite
-make test-linux   # runs the 53-check Linux compiler and runtime suite
+make test-macos   # runs the macOS compiler and runtime suite
+make test-linux   # runs the Linux compiler and runtime suite
 ```
 
 ## Documentation
 
-- [WARPCC.md](WARPCC.md): Architecture of all `warpcc` subsystems and upstream `0.5.7` alignment.
-- [CHANGELOG.md](CHANGELOG.md): Version history across `v0.1.0` through `v0.3.5`.
+- [WARPCC.md](WARPCC.md): Architecture of all `warpcc` subsystems and upstream `0.5.10` alignment.
+- [CHANGELOG.md](CHANGELOG.md): Version history across `v0.1.0` through `v0.4.0`.
 - [LIBWARPCC_VERDICT.md](LIBWARPCC_VERDICT.md): `libwarpcc` baseline implementation report, kill-gate measurements, sanitizer sweeps, and limits across Apple Silicon macOS, ARM64 Linux, and x86-64 Linux.
-- [docs/start-here.md](docs/start-here.md) and [docs/plugins.md](docs/plugins.md): Upstream FTLC language, compiler, and plugin documentation.
+- [docs/start-here.md](docs/start-here.md), [docs/plugins.md](docs/plugins.md), [docs/shared-libraries.md](docs/shared-libraries.md), and [ts/readme.md](ts/readme.md): Upstream FTLC language, compiler, plugin, shared-library, and FTL TS documentation.
 
 ## License and Attribution
 

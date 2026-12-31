@@ -503,6 +503,7 @@ void fold_unwritten_globals(Module& m) {
         const auto& name = m.globals[g].name;
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info" || name == "__ftl_wjit_mod_id")
             written[g] = taken[g] = 1;
+        if (glibc_bridge && name == "__ftl_glibc_bridge_dlsym") written[g] = taken[g] = 1;
         if (m.globals[g].readonly) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
     }
@@ -528,7 +529,7 @@ void fold_unwritten_globals(Module& m) {
 
 [[gnu::noinline]] bool reciprocal_invariant_divisions(Function& f) {
     auto candidate = [](const Inst* i) {
-        return is_div(i->op) && i->ty == Ty::I32 && !i->ops[1]->is_const();
+        return is_div(i->op) && i->ty == Ty::I32 && !i->ops[1]->is_const() && !(target_has_neon && (i->op == Op::SDiv || i->op == Op::SRem));
     };
     if (!f.may_div) return false;
     if (none_of(f.blocks, [&](const Block* b) { return !b->cold && any_of(b->insts, candidate); })) return false;

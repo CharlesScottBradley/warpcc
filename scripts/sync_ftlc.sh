@@ -7,7 +7,7 @@
 #
 # Usage:
 #   scripts/sync_ftlc.sh [--version <tag>] [--target <a64-macos|a64-linux|x64-linux>]
-#                        [--out <path>] [--print-version]
+#                        [--out <path>] [--with-ts] [--print-version]
 
 set -euo pipefail
 
@@ -18,6 +18,7 @@ VERSION_H="${REPO_ROOT}/src/version.h"
 VERSION=""
 TARGET=""
 OUT_PATH="${PREFIX:-${HOME}/.ftlc}/bin/ftlc"
+WITH_TS=0
 PRINT_ONLY=0
 
 while [ $# -gt 0 ]; do
@@ -25,6 +26,7 @@ while [ $# -gt 0 ]; do
     --version)       VERSION="$2"; shift 2 ;;
     --target)        TARGET="$2"; shift 2 ;;
     --out)           OUT_PATH="$2"; shift 2 ;;
+    --with-ts)       WITH_TS=1; shift 1 ;;
     --print-version) PRINT_ONLY=1; shift 1 ;;
     -h|--help)
       sed -n '1,12p' "$0"
@@ -73,27 +75,33 @@ BASE_URL="https://github.com/rysana-os/ftlc/releases/download/${VERSION}"
 TMPD="$(mktemp -d)"
 trap 'rm -rf "${TMPD}"' EXIT
 
-echo "Downloading official FTLC ${VERSION} (${BIN_NAME}) -> ${OUT_PATH}"
+verify_and_install() {
+  local bin_name="$1"
+  local dest="$2"
+  echo "Downloading official FTLC ${VERSION} (${bin_name}) -> ${dest}"
+  curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${bin_name}" -o "${TMPD}/${bin_name}"
+  local exp got
+  exp="$(awk -v name="${bin_name}" '{sub(/^[*]/, "", $2); sub(/^\.\//, "", $2); if ($2 == name) print $1}' "${TMPD}/checksums.txt")"
+  if ! [[ "${exp}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "ERROR: missing or invalid SHA-256 entry for ${bin_name} in checksums.txt" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "${TMPD}/${bin_name}" | awk '{print $1}')"
+  else
+    got="$(shasum -a 256 "${TMPD}/${bin_name}" | awk '{print $1}')"
+  fi
+  if [ "${exp}" != "${got}" ]; then
+    echo "ERROR: SHA-256 mismatch for ${bin_name}: expected=${exp} got=${got}" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "${dest}")"
+  install -m 755 "${TMPD}/${bin_name}" "${dest}"
+  echo "Verified ${bin_name} (${exp}) -> ${dest}"
+}
+
 curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/checksums.txt" -o "${TMPD}/checksums.txt"
-curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${BIN_NAME}" -o "${TMPD}/${BIN_NAME}"
-
-EXP="$(awk -v name="${BIN_NAME}" '{sub(/^[*]/, "", $2); sub(/^\.\//, "", $2); if ($2 == name) print $1}' "${TMPD}/checksums.txt")"
-if ! [[ "${EXP}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-  echo "ERROR: missing or invalid SHA-256 entry for ${BIN_NAME} in checksums.txt" >&2
-  exit 1
+verify_and_install "ftlc-${TARGET}" "${OUT_PATH}"
+if [ "${WITH_TS}" -eq 1 ]; then
+  verify_and_install "ftl-ts-${TARGET}" "$(dirname "${OUT_PATH}")/ftl-ts"
 fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-  GOT="$(sha256sum "${TMPD}/${BIN_NAME}" | awk '{print $1}')"
-else
-  GOT="$(shasum -a 256 "${TMPD}/${BIN_NAME}" | awk '{print $1}')"
-fi
-
-if [ "${EXP}" != "${GOT}" ]; then
-  echo "ERROR: SHA-256 mismatch for ${BIN_NAME}: expected=${EXP} got=${GOT}" >&2
-  exit 1
-fi
-
-mkdir -p "$(dirname "${OUT_PATH}")"
-install -m 755 "${TMPD}/${BIN_NAME}" "${OUT_PATH}"
-echo "Verified ${BIN_NAME} (${EXP}) -> ${OUT_PATH}"

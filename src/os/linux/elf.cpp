@@ -170,12 +170,15 @@ struct SymbolData {
 #include "os/windows/pe.h"
 #endif
 
+#include "os/linux/glibc_bridge.h"
+
 [[gnu::always_inline]] static inline void mark_live(const LinkImage& img, const IR::Module& m, Vec<u8>& glob_live,
                                                    Vec<u8>& str_live) {
     Vec<i32> work;
     for (auto& r : img.relocs) {
         if (r.kind != RelocKind::Abs32 && r.kind != RelocKind::Rel32 && r.kind != RelocKind::TpOff32
             && r.kind != RelocKind::A64MovAbs32 && r.kind != RelocKind::ImageOff32
+            && r.kind != RelocKind::A64Adr21 && r.kind != RelocKind::A64Literal19
             && r.kind != RelocKind::A64MovTpOff32 && r.kind != RelocKind::A64AdrPage21
             && r.kind != RelocKind::A64TpSub12)
             continue;
@@ -227,7 +230,7 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
 usize text_start(const LinkImage& img) {
     if (img.emit_jit_blob) return 0;
     usize align = max<usize>(img.code_align, 16);
-    usize headers = img.shared ? 5 : (img.pie ? 8 : 4);
+    usize headers = img.shared ? 5 : ((img.pie ? 8 : 4) + 3 * glibc_bridge);
     return target_os_windows ? page : (64 + headers * 56 + align - 1) & ~(align - 1);
 }
 
@@ -239,12 +242,12 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                return (r.kind == RelocKind::A64Call26 || r.kind == RelocKind::CallRel32) && r.func
                    && r.func->text_pos < 0 && target_host_function(r.func->name);
            });
-    if (img.shared || has_host_imp || !m.host_exports.empty() || !m.host_data_exports.empty())
+    if (!glibc_bridge && (img.shared || has_host_imp || !m.host_exports.empty() || !m.host_data_exports.empty()))
         return dyn_elf::write_dynamic_elf(path, img, m);
 #endif
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);
-    [[maybe_unused]] const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
+    [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro);
     usize text_off = text_start(img);
     usize text_end = text_off + img.code_size;
     const u64 segment_align = img.pie ? need.image_align() : page;
@@ -340,6 +343,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     std::memcpy(data.data() + (tcb_addr - data_addr), &tcb_addr, 8);
     u64 tls_image = data_addr + data.size() - (tls_size - tls_init);
     data.resize(data.size() + tls_init, 0);
+    GlibcBridge bridge;
+    if (glibc_bridge) bridge.reserve(data, data_addr);
     const bool syms = img.debug || img.symbols || debug_env().syms != nullptr;
     Relative relative;
     u64 relr_addr = 0, rela_addr = 0, dynamic_addr = 0;
@@ -388,6 +393,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             std::memcpy(image_at(glob_addr[i]), info, 40);
             break;
         }
+    if (glibc_bridge) bridge.fill(data, data_addr, m, glob_addr, glob_live);
     if (need.relocates()) {
         auto put = [&, to = image_at(relr_addr)](auto... v) mutable { ((std::memcpy(to, &v, 8), to += 8), ...); };
         for (u64 v : relative.relr) put(v);
@@ -418,6 +424,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         if (v != i32(v)) fatal("{} too large for 32-bit addressing", what);
         patch32(at, u32(v));
     };
+    const u64 tp = glibc_bridge ? GlibcBridge::thread_pointer(tls_start, tls_align, tcb_addr) : tcb_addr;
     for (const Reloc& r : img.relocs) {
         switch (r.kind) {
             case RelocKind::A64Call26: {
@@ -431,16 +438,24 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
             case RelocKind::A64MovAbs32:
             case RelocKind::A64MovTpOff32: {
                 u64 addr = (r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend);
-                if (r.kind == RelocKind::A64MovTpOff32 && i64(addr - tcb_addr) != i32(addr - tcb_addr))
+                if (r.kind == RelocKind::A64MovTpOff32 && i64(addr - tp) != i32(addr - tp))
                     fatal("thread-local data too large for 32-bit addressing");
-                u32 v = r.kind == RelocKind::A64MovTpOff32 ? u32(addr - tcb_addr) : u32(addr);
+                u32 v = r.kind == RelocKind::A64MovTpOff32 ? u32(addr - tp) : u32(addr);
                 if (r.kind == RelocKind::A64MovAbs32 && addr > 0xffffffff) fatal("data segment too large for absolute addressing");
                 patch_or(r.at, (v & 0xFFFF) << 5);
                 patch_or(r.at + 4, (v >> 16) << 5);
                 break;
             }
+            case RelocKind::A64Adr21:
+            case RelocKind::A64Literal19: {
+                i64 off = i64((r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend)) - i64(image_base + text_off + r.at);
+                if (off >= (i64{1} << 20) || off < -(i64{1} << 20)) fatal("internal: data too far for adr");
+                if (r.kind == RelocKind::A64Literal19 && (off & 3)) fatal("internal: a misaligned literal");
+                patch_or(r.at, u32(off & 3) << 29 | (u32(off >> 2) & 0x7FFFF) << 5);
+                break;
+            }
             case RelocKind::A64TpSub12: {
-                u64 below = tcb_addr - glob_addr[r.index];
+                u64 below = tp - glob_addr[r.index];
                 u32 w, before;
                 std::memcpy(&w, img.code + r.at, 4);
                 std::memcpy(&before, img.code + r.at - 4, 4);
@@ -560,6 +575,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         put(ph, type, flags, off, addr, addr, file_size, mem_size, align);
         ph += 56;
     };
+    if (glibc_bridge) bridge.segments(segment, data_off - data_addr, tls_start, tls_size, tls_align);
     if (img.pie) segment(pt_phdr, pf_r, 64, 64, headers * 56, headers * 56, 8);
     segment(pt_load, pf_r | pf_x, 0, image_base, text_end, text_end, segment_align);
     segment(pt_load, pf_r, ro_off, ro_addr, ro.size(), ro.size(), segment_align);

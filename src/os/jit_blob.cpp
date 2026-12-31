@@ -373,6 +373,8 @@ void write_jit_blob(const char* path, LinkImage& img, IR::Module& m) {
                 }
                 break;
             }
+            case RelocKind::A64Adr21:
+            case RelocKind::A64Literal19:
             case RelocKind::TableRel32:
             case RelocKind::FuncTable64:
             case RelocKind::A64MovAbs32:

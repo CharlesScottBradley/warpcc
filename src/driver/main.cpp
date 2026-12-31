@@ -228,6 +228,7 @@ struct LinkFlags {
     bool debug = false;
     bool ssp = false, ssp_strong = false, ssp_all = false;
     bool hardened = false;
+    bool glibc_bridge = false;
     bool common = false;
     bool frame_pointer = false;
     bool pie = false;
@@ -260,9 +261,12 @@ struct Options {
     String p1689_file, p1689_target;
     String plugin_out;
     String profile, pgo_train;
+    String explicit_pie;
     int opt_level = 0;
     u32 quote_count = 0;
     u32 system_from = 0;
+    bool explicit_static = false;
+    bool no_glibc_bridge = false;
     bool level_default = false;
     bool level_given = false;
     bool deps_only = false;
@@ -430,9 +434,9 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-MD, -MMD\talso write make dependencies (.d), as gcc does\n"
      "-MF -MT -MQ -MP\tthe dependency file's name, targets, phony rules\n"
      "-l<name>, -L<dir>\tlink lib<name>.a, made by ftlc, from <dir>; -lm,\n"
-     "\t-lpthread, -lstdc++ need nothing\n"
+     "\t-lpthread, -ldl, -lstdc++ need nothing\n"
      "-Wl,<options>\tlinker options: -l, -L and, on Linux, -pie, -no-pie\n"
-     "-static, -s\thave no effect: FTLC's programs are static\n"
+     "-static, -s\thave no effect (static unless -fdlopen)\n"
      "-pie\tload the program at a random address (Linux)\n"
      "--cache\treuse the results of unchanged compiles\n"
      "\t(FTLC_CACHE=1: always)\n"
@@ -558,6 +562,9 @@ String target_topic() {
                "-Wl,--export=<name>\texport the function <name> from the module\n") +
             (Ftl::target_ptr_size == 8 ? "\tthe engine needs memory64, simd128 and (-O3) tail calls\n"
                                        : "\tthe engine needs simd128 and (-O3) tail calls\n"));
+    if (Ftl::target_has_glibc_bridge)
+        t += "-fdlopen\tstart through glibc's loader, so that dlopen works\n"
+             "\t(experimental)\n";
     t += "-fsanitize=undefined\tcheck for undefined behavior while the program\n"
          "\truns (gcc's checks and names)\n"
          "-ftrapv\tsigned overflow ends the program\n"
@@ -682,6 +689,7 @@ String help_lines(StringView text, bool c) {
     use("        ", "run <file> [args]...", "compile and run it (also a #! script)");
     use("        ", "help [<topic>]", "more options and details");
     use("        ", "upgrade [<version>]", "get the newest version, or <version>");
+    use("        ", "install <tool>...", "add a tool: ts (TypeScript, FTL TS)");
     String run_it = Ftl::target_os_windows ? " && a.exe"
                     : Ftl::target_os_macos ? ""
                     : !Ftl::target_os_unix ? ""
@@ -899,6 +907,7 @@ Options parse_args(int argc, char** argv) {
     bool verbose = false;
     bool level_given = false;
     bool ssp_given = false;
+    String pie_flag, static_flag;
     String pic_option;
     bool trapv = false;
     i64 cxx_year = 0;
@@ -1004,7 +1013,7 @@ Options parse_args(int argc, char** argv) {
             for (usize at = 4, e, v; a[2] == 'l' && at < a.size(); at = e + 1) {
                 e = min(a.find(',', at), a.size()), v = at + 2;
                 StringView flag = StringView(a).substr(at, e - at);
-                if (Ftl::target_can_pie && (flag == "-pie" || flag == "--pie" || flag == "-static-pie" || flag == "-pic-executable" || flag == "--pic-executable")) o.link.pie = true;
+                if (Ftl::target_can_pie && (flag == "-pie" || flag == "--pie" || flag == "-static-pie" || flag == "-pic-executable" || flag == "--pic-executable")) o.link.pie = true, pie_flag = a;
                 if (Ftl::target_can_pie && (flag == "-no-pie" || flag == "--no-pie")) o.link.pie = false;
                 if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable") {
                     o.shared = true;
@@ -1070,6 +1079,11 @@ Options parse_args(int argc, char** argv) {
             o.link.ssp_all = a == "-fstack-protector-all";
             if (!Ftl::target_has_stack_protector && a[2] != 'n' && !contains(ignored_hardening, a))
                 ignored_hardening.push_back(a);
+        } else if (f_switch("dlopen", o.link.glibc_bridge)) {
+            o.no_glibc_bridge = !o.link.glibc_bridge;
+            if (o.link.glibc_bridge && !Ftl::target_has_glibc_bridge && !Ftl::target_loads_libraries)
+                option_error("FTLC does not support '%s' on this target", a.c_str());
+            o.link.glibc_bridge &= Ftl::target_has_glibc_bridge;
         } else if (a == "-fhardened") o.link.hardened = true;
         else if (a.starts_with("-fsanitize") || a.starts_with("-fno-sanitize"))
             sanitize_option(a);
@@ -1145,12 +1159,14 @@ Options parse_args(int argc, char** argv) {
                                             || a == "-mno-avx256-split-unaligned-load"
                                             || a == "-mno-avx256-split-unaligned-store")))
             continue;
-        else if (Ftl::target_can_pie && (a == "-pie" || a == "-static-pie" || a == "-no-pie")) o.link.pie = a[1] != 'n';
+        else if (Ftl::target_can_pie && (a == "-pie" || a == "-static-pie" || a == "-no-pie")) o.link.pie = a[1] != 'n', pie_flag = a;
         else if ((a == "-pie" || a == "-static-pie") && !Ftl::target_os_macos)
             note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
         else if (a.starts_with("-g") || a == "-pipe" || a.starts_with("-pedantic") || a == "-m64"
-                 || a == "-no-pie" || a.starts_with("-static"))
+                 || a == "-no-pie" || a.starts_with("-static")) {
+            if (a == "-static") static_flag = a;
             continue;
+        }
         else if (a.starts_with("-x") && (a.size() > 2 || i + 1 < argc)) {
             String l = a.size() > 2 ? a.substr(2) : String(argv[++i]);
             if (l == "c" || l == "c-header" || l == "cpp-output") o.lang = Options::Lang::C;
@@ -1329,6 +1345,14 @@ Options parse_args(int argc, char** argv) {
     if (o.link.wrapv) Ftl::sanitize.checks &= ~(Ftl::SanSignedOverflow | Ftl::SanShiftBase);
     else if (trapv) Ftl::sanitize.checks |= Ftl::SanSignedOverflow, Ftl::sanitize.abort |= Ftl::SanSignedOverflow;
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
+    o.explicit_static = !static_flag.empty();
+    if (o.link.pie) o.explicit_pie = pie_flag;
+    if (o.link.glibc_bridge && (o.shared || o.emit_jit_blob))
+        option_error("'-fdlopen' cannot be combined with '-shared' or '--emit-jit-blob'");
+    if (o.link.glibc_bridge && o.link.pie)
+        note_no_effect(pie_flag + " has no effect with -fdlopen: the program loads at a fixed address");
+    if (o.link.glibc_bridge && !static_flag.empty())
+        note_no_effect("-static has no effect with -fdlopen: the program is a dynamic executable that glibc's loader starts");
     if (!pic_option.empty() && !o.link.pie && !o.shared && !Ftl::target_os_macos)
         note_no_effect(pic_option + (Ftl::target_can_pie ? " only defines its macros: -pie makes a position-independent executable"
                                                          : " has no effect: FTLC's executables load at a fixed address"));
@@ -1362,6 +1386,8 @@ Options parse_args(int argc, char** argv) {
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib") || base.ends_with(".tbd"))) {
+            if (o.link.glibc_bridge)
+                option_error("'-fdlopen' cannot be combined with direct shared library input '%s'", o.inputs[k]);
             Vec<Ftl::DynImport::DynLib> dls;
             if (!Ftl::DynImport::load_dyn_libs(String(in), dls, Ftl::arch_info.arch == Ftl::Arch::A64))
                 Ftl::fatal("'%s': cannot read shared library symbols", o.inputs[k]);
@@ -1993,7 +2019,7 @@ constexpr LinkFlagField link_flag_fields[] = {
     {"uchar", &LinkFlags::unsigned_char, false}, {"debug", &LinkFlags::debug, false},
     {"ssp", &LinkFlags::ssp, false},             {"sspstrong", &LinkFlags::ssp_strong, false},
     {"sspall", &LinkFlags::ssp_all, false},      {"hardened", &LinkFlags::hardened, false},
-    {"common", &LinkFlags::common, false},
+    {"common", &LinkFlags::common, false},       {"glibcbridge", &LinkFlags::glibc_bridge, false},
     {"fp", &LinkFlags::frame_pointer, false},
 };
 
@@ -2003,6 +2029,7 @@ void code_flags(const Options& opt) {
     Ftl::stack_protector = Ftl::target_has_stack_protector ? (l.ssp_all ? 3 : l.ssp_strong ? 2 : l.ssp ? 1 : 0) : 0;
     Ftl::plain_char_signed = !l.unsigned_char, Ftl::signed_wrap = l.wrapv;
     Ftl::rounding_math = l.rounding_math;
+    Ftl::glibc_bridge = l.glibc_bridge;
 }
 
 bool runtime_library(StringView n) {
@@ -2133,6 +2160,8 @@ String asm_preprocess(const Options& opt, const char* path, StringView text, boo
         if (Ftl::Track::Recorder* r = Ftl::Track::recorder; status == 0) {
             String rec = std::to_string(said.size()) + '\n' + said;
             for (const Ftl::Track::Entry& e : r->entries) rec += String(1, e.kind) + e.path + '\0' + e.value + '\0';
+            rec += r->uncacheable ? 'u' : 'c';
+            Ftl::BuildCache::seal(rec);
             if (FILE* f = std::fopen(reads.c_str(), "wb")) std::fwrite(rec.data(), 1, rec.size(), f), std::fclose(f);
         }
         std::fflush(nullptr);
@@ -2141,7 +2170,10 @@ String asm_preprocess(const Options& opt, const char* path, StringView text, boo
     int ws = 0;
     bool ok = pid > 0 && waitpid(pid, &ws, 0) == pid && WIFEXITED(ws) && WEXITSTATUS(ws) == 0;
     ok = ok && Ftl::read_regular_file(tmp, out);
-    if (String rec; ok && Ftl::read_regular_file(reads, rec)) {
+    StringView body;
+    if (String rec; ok && Ftl::read_regular_file(reads, rec) && Ftl::BuildCache::unseal(rec, {}, body) && !body.empty()) {
+        if (body.back() != 'c') Ftl::Track::uncacheable("assembly preprocessing was not cacheable");
+        rec.resize(body.size() - 1);
         usize said = std::strtoull(rec.c_str(), nullptr, 10), from = rec.find('\n') + 1;
         Ftl::diag_captured(StringView(rec).substr(from, said));
         rec.erase(0, from + said);
@@ -2152,7 +2184,7 @@ String asm_preprocess(const Options& opt, const char* path, StringView text, boo
             Ftl::Track::add(static_cast<Ftl::Track::Kind>(rec[at]), StringView(rec).substr(at + 1, p - at - 1),
                             rec.substr(p + 1, z - p - 1));
         }
-    }
+    } else if (ok) Ftl::Track::uncacheable("missing assembly dependencies");
     unlink(tmp.c_str()), unlink(reads.c_str());
     if (!ok) std::exit(1);
     String result;
@@ -2996,10 +3028,11 @@ FuncCodeCache* func_code_cache = nullptr;
 struct CacheSession {
     Ftl::Backend::FuncCodeCache funcs;
     String pack;
-    Ftl::Hash128 key;
+    Ftl::Hash128 key, command, program;
+    const Ftl::BuildCache::Config* config = nullptr;
     Ftl::Track::Recorder rec;
     Ftl::BuildCache::Result result;
-    bool storable = true;
+    bool storable = true, has_program = false;
     void inputs_done() { Ftl::Track::recorder = nullptr; }
     void wrote(char kind, const String& path, String&& bytes) {
         if (kind == 'x') {
@@ -3164,6 +3197,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             for (const LinkFlagField& f : link_flag_fields)
                 if (u.link.*f.flag != LinkFlags{}.*f.flag) opt.link.*f.flag = u.link.*f.flag;
         }
+        if (opt.no_glibc_bridge) opt.link.glibc_bridge = false;
         code_flags(opt);
         opt.input = (u0.shown.empty() ? u0.path : u0.shown).c_str();
         every_header = !pull_units(*units, plan, main_lines);
@@ -3468,7 +3502,6 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
     if (object) {
-        if (cache_session) cache_session->inputs_done();
         Unit& u = (*units)[0];
         UnorderedSet<StringView> seen;
         char hex[24];
@@ -3479,6 +3512,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     std::snprintf(hex, sizeof hex, "%016llx ", static_cast<unsigned long long>(Ftl::fnv1a(read_file(h.c_str()))));
                     u.headers.push_back(hex + canonical_path(h));
                 }
+        if (cache_session) cache_session->inputs_done();
         link_summary(prog, cxx, u);
         String obj = Ftl::Backend::object_file(serialize_unit(u));
         write_whole(object, obj);
@@ -3693,20 +3727,22 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         }
     }
     if constexpr (Ftl::target_os_linux) {
-        dyn_linux = !mod.host_imports.empty() || !mod.host_exports.empty() || !mod.host_data_exports.empty();
-        for (const IR::Function* f : mod.funcs) {
-            if (dyn_linux) break;
-            for (const IR::Block* b : f->blocks) {
+        if (!opt.link.glibc_bridge) {
+            dyn_linux = !mod.host_imports.empty() || !mod.host_exports.empty() || !mod.host_data_exports.empty();
+            for (const IR::Function* f : mod.funcs) {
                 if (dyn_linux) break;
-                for (const IR::Inst* ins : b->insts)
-                    if (ins->op == IR::Op::Call && ins->callee && ins->callee->blocks.empty()
-                        && Ftl::target_host_function(ins->callee->name)) {
-                        dyn_linux = true;
-                        break;
-                    }
+                for (const IR::Block* b : f->blocks) {
+                    if (dyn_linux) break;
+                    for (const IR::Inst* ins : b->insts)
+                        if (ins->op == IR::Op::Call && ins->callee && ins->callee->blocks.empty()
+                            && Ftl::target_host_function(ins->callee->name)) {
+                            dyn_linux = true;
+                            break;
+                        }
+                }
             }
+            mod.indirect_tls = mod.shared || dyn_linux;
         }
-        mod.indirect_tls = mod.shared || dyn_linux;
     } else if constexpr (Ftl::target_os_macos) {
         mod.indirect_tls = mod.shared;
     }
@@ -3725,8 +3761,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.symbols = opt.assembly;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
-    co.pie = opt.link.pie && !(Ftl::target_os_linux && dyn_linux && !opt.shared);
-    if (opt.link.pie && !co.pie && !Ftl::diag_no_warnings())
+    co.pie = opt.link.pie && !opt.link.glibc_bridge && !(Ftl::target_os_linux && dyn_linux && !opt.shared);
+    if (opt.link.pie && !co.pie && !opt.link.glibc_bridge && !Ftl::diag_no_warnings())
         Ftl::diag_driver_message(false, "ignoring -pie for dynamic Linux executable (emits fixed-address ET_EXEC)");
     co.shared = opt.shared;
     co.emit_jit_blob = opt.emit_jit_blob;
@@ -3749,7 +3785,23 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         exe.memo_all = !memo.disk.empty() || pack;
     }
     if (facts) IR::Facts::on = true, IR::Facts::begin(mod);
-    IR::optimize(mod, opt.opt_level, opt.emit_ir ? nullptr : &exe);
+    String kept;
+    bool same_program = false;
+    if (cache_session && !opt.emit_ir && undefined_uses.empty() && !co.debug && !inline_notes
+        && IR::module_key(mod, cache_session->program)) {
+        Hasher h;
+        h.field("ftlc program 1").field(cache_session->funcs.salt);
+        for (Hash128 k : {cache_session->command, cache_session->program}) h.add_u64(k.lo).add_u64(k.hi);
+        for (const LinkFlagField& f : link_flag_fields) h.add_u64(opt.link.*f.flag);
+        h.add_u64(u64(opt.opt_level)).add_u64(opt.isa).add_u64(u64(opt.zmm) | u64(cxx) << 1 | u64(x87_long_double) << 2);
+        h.add_u64(u64(Ftl::sanitize.checks) | u64(Ftl::sanitize.abort) << 32);
+        h.add_u64(u64(Ftl::sanitize.trap) | u64(Ftl::sanitize.cxx20_shift) << 1);
+        h.add_u64(u64(Ftl::stack_protector)).add_u64(u64(co.frame_pointer) | u64(co.pie) << 1);
+        cache_session->program = h.finish(), cache_session->has_program = true;
+        same_program = BuildCache::lookup_program(*cache_session->config, cache_session->program, kept);
+    }
+    bool reuse_program = same_program && !cache_session->funcs.verify;
+    if (!reuse_program) IR::optimize(mod, opt.opt_level, opt.emit_ir ? nullptr : &exe);
     if (exe.memo_on && memo.verify)
         std::fprintf(stderr, "ftlc: runtime memo: %zu functions verified\n", memo.hits.load());
     if (facts) IR::Facts::write(opt.facts, mod, opt.opt_level);
@@ -3813,9 +3865,19 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
     if (cache_session) cache_session->inputs_done();
     String exe_bytes;
-    if (cache_session) Ftl::output_copy = &exe_bytes;
-    exe.write(opt.output.c_str());
-    Ftl::output_copy = nullptr;
+    if (reuse_program) {
+        Ftl::write_output_file(opt.output.c_str(), {StringView(kept)}, true);
+        exe_bytes = std::move(kept);
+    } else {
+        if (cache_session) Ftl::output_copy = &exe_bytes;
+        exe.write(opt.output.c_str());
+        Ftl::output_copy = nullptr;
+        if (same_program && exe_bytes != kept) {
+            BuildCache::discard_program(*cache_session->config, cache_session->program);
+            fatal("FTLC_CACHE_VERIFY: the executable kept for an equal program differs from a new one");
+        }
+        if (same_program) std::fprintf(stderr, "program cache: the same program (verified)\n");
+    }
     if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
     {
         Vec<String> outputs;
@@ -3953,7 +4015,7 @@ StringView uncached_variable() {
 }
 
 bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache::Config& cfg, Ftl::Hash128& key,
-               Ftl::Hash128& pack) {
+               Ftl::Hash128& pack, Ftl::Hash128 (*related)[2] = nullptr) {
     if (opt.emit_ir || opt.syntax_only || opt.preprocess || opt.assembly || opt.time_phases
         || opt.time_json || opt.plugin_trace || !opt.facts.empty()
         || opt.pgo != Options::Pgo::None || !opt.pgo_train.empty()
@@ -3973,11 +4035,29 @@ bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache:
     Ftl::Hasher h;
     h.field("ftlc build cache 1").field(id).field(Ftl::target_name()).field(cwd);
     h.add_u64(Ftl::diag_color());
+    h.add_u64(opt.quote_count).add_u64(opt.system_from).add_u64(opt.include_dirs.size());
+    for (const String& d : opt.include_dirs) h.field(d);
+    h.add_u64(embed_dirs.size());
+    for (const String& d : embed_dirs) h.field(d);
+    const char* sde = std::getenv("SOURCE_DATE_EPOCH");
+    h.add_u64(sde != nullptr);
+    if (sde) h.field(sde);
     for (const Ftl::Plugin::Plugin* p : Ftl::Plugin::all()) h.field(p->name);
     Ftl::Hasher p;
     p.field("ftlc function code pack 1").field(id).field(Ftl::target_name()).field(cwd);
+    Ftl::Hasher flags;
+    flags.field("ftlc related packs 1").field(id).field(Ftl::target_name());
+    auto front_end_only = [](StringView a) {
+        return !a.starts_with('-') || a.starts_with("-D") || a.starts_with("-U") || a.starts_with("-I") || a.starts_with("-M")
+            || (a.starts_with("-W") && !a.starts_with("-Wl,")) || a == "-c" || a == "-include" || a == "-isystem"
+            || a == "-iquote" || a == "-idirafter" || a.starts_with("-l") || a.starts_with("-L");
+    };
     for (int i = 1; i < argc; ++i) {
         StringView a(argv[i]);
+        if (a == "--") {
+            for (; i < argc; ++i) h.field(argv[i]), p.field(argv[i]);
+            break;
+        }
         if (a.starts_with("--cache")) continue;
         if (a == "-j" && i + 1 < argc) {
             ++i;
@@ -3986,12 +4066,21 @@ bool cache_key(const Options& opt, int argc, char** argv, const Ftl::BuildCache:
         if (a.starts_with("-j") && a.size() > 2) continue;
         h.field(a);
         if (a == "-o" && i + 1 < argc) h.field(argv[++i]);
-        else if (!a.starts_with("-o") && !a.starts_with(link_want_flag)) p.field(a);
-        if (a.starts_with("-m") && a.ends_with("=native")) h.add_u64(isa_native()), p.add_u64(isa_native());
+        else if (!a.starts_with("-o") && !a.starts_with(link_want_flag)) {
+            bool flag = !front_end_only(a);
+            p.field(a);
+            if (flag) flags.field(a);
+            if (takes_value(a) && i + 1 < argc) {
+                h.field(argv[++i]), p.field(argv[i]);
+                if (flag) flags.field(argv[i]);
+            }
+        }
+        if (a.starts_with("-m") && a.ends_with("=native"))
+            h.add_u64(isa_native()), p.add_u64(isa_native()), flags.add_u64(isa_native());
     }
-    if (const char* sde = std::getenv("SOURCE_DATE_EPOCH")) h.field("SOURCE_DATE_EPOCH"), h.field(sde);
     key = h.finish();
     pack = p.finish();
+    if (related) (*related)[1] = flags.finish(), (*related)[0] = flags.field(cwd).finish();
     return true;
 }
 
@@ -4059,6 +4148,11 @@ int main_on_large_stack(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "upgrade") == 0)
         return argc > 2 && (!std::strcmp(argv[2], "--help") || !std::strcmp(argv[2], "-h")) ? Upgrade::help()
                                                                                          : Upgrade::main(argc, argv);
+    for (const char* c : {"install", "uninstall"})
+        if (argc >= 2 && std::strcmp(argv[1], c) == 0)
+            return argc > 2 && (!std::strcmp(argv[2], "--help") || !std::strcmp(argv[2], "-h")) ? Upgrade::install_help()
+                   : c[0] == 'i'                                                                 ? Upgrade::install_main(argc, argv)
+                                                                                                 : Upgrade::uninstall_main(argc, argv);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--diff-opt") == 0) return Run::main(argc, argv, 1, true);
         if (argv[i][0] != '-') break;
@@ -4067,6 +4161,7 @@ int main_on_large_stack(int argc, char** argv) {
     int cache_flag = -1;
     for (int i = 1; i < argc; ++i) {
         StringView a(argv[i]);
+        if (a == "--") break;
         if (a == "--cache" || a == "--cache=on") cache_flag = 1;
         else if (a == "--cache=off") cache_flag = 0;
         else if (a == "--cache=stats" || a == "--cache=clear")
@@ -4081,26 +4176,35 @@ int main_on_large_stack(int argc, char** argv) {
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
     BuildCache::Config cache_cfg = BuildCache::config(cache_flag);
-    Hash128 key, pack_key;
-    if (cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key)) {
+    Hash128 key, pack_key, related[2];
+    if (cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key, &related)) {
         static CacheSession session;
-        session.key = key;
+        session.key = key, session.command = pack_key, session.config = &cache_cfg;
         BuildCache::Result hit;
-        if (BuildCache::lookup(cache_cfg, session.key, hit)) {
+        const char* verify = std::getenv("FTLC_CACHE_VERIFY");
+        bool found = BuildCache::lookup(cache_cfg, session.key, hit);
+        bool audit = found && verify && std::strcmp(verify, "full") == 0;
+        if (found && !audit) {
             BuildCache::count_outcome(cache_cfg, 0);
             return replay(hit);
         }
         cache_session = &session;
         String pack_path = BuildCache::entry_path(cache_cfg, 'p', pack_key);
-        if (Ftl::read_regular_file(pack_path, session.pack)
-            && !BuildCache::decode_pack(session.pack, session.funcs.old)) {
+        Hash128 from_key = pack_key;
+        bool own_pack = Ftl::read_regular_file(pack_path, session.pack);
+        for (usize k = 0; !own_pack && session.pack.empty() && k < 2; ++k)
+            if (Hash128 of; BuildCache::load_link(cache_cfg, related[k], of)) {
+                pack_path = BuildCache::entry_path(cache_cfg, 'p', of), from_key = of;
+                Ftl::read_regular_file(pack_path, session.pack);
+            }
+        if (!session.pack.empty() && !BuildCache::decode_pack(session.pack, session.funcs.old, from_key)) {
             session.funcs.old.clear();
             unlink(pack_path.c_str());
         } else if (!session.pack.empty()) {
             BuildCache::touch(pack_path);
         }
+        pack_path = BuildCache::entry_path(cache_cfg, 'p', pack_key);
         session.funcs.salt = BuildCache::build_id(cache_cfg);
-        const char* verify = std::getenv("FTLC_CACHE_VERIFY");
         session.funcs.verify = verify && *verify && std::strcmp(verify, "0") != 0;
         Backend::func_code_cache = &session.funcs;
         Track::recorder = &session.rec;
@@ -4109,15 +4213,27 @@ int main_on_large_stack(int argc, char** argv) {
         diag_capture(nullptr);
         Track::recorder = nullptr;
         Backend::func_code_cache = nullptr;
+        if (audit) {
+            if (status || !session.storable || session.rec.uncacheable || !(session.result == hit)) {
+                BuildCache::discard_results(cache_cfg, session.key);
+                fatal("FTLC_CACHE_VERIFY: cached result differs from the current build");
+            }
+            std::fprintf(stderr, "build cache: complete result verified\n");
+            BuildCache::count_outcome(cache_cfg, 0);
+            return 0;
+        }
         if (status == 0 && !session.funcs.fresh.empty()) {
-            if (session.funcs.misses.load() || session.funcs.old.empty())
-                BuildCache::put_atomic(pack_path, BuildCache::encode_pack(session.funcs.fresh));
+            if (session.funcs.misses.load() || !own_pack || session.funcs.old.empty()) {
+                BuildCache::put_atomic(pack_path, BuildCache::encode_pack(session.funcs.fresh, pack_key));
+                for (const Hash128& r : related) BuildCache::store_link(cache_cfg, r, pack_key);
+            }
             if (session.funcs.verify)
                 std::fprintf(stderr, "function code cache: %zu reused (verified), %zu generated\n",
                              session.funcs.hits.load(), session.funcs.misses.load());
         }
         if (status == 0 && session.storable && !session.rec.uncacheable) {
-            BuildCache::store(cache_cfg, session.key, std::move(session.rec.entries), session.result);
+            BuildCache::store(cache_cfg, session.key, std::move(session.rec.entries), session.result,
+                              session.has_program ? &session.program : nullptr);
             BuildCache::count_outcome(cache_cfg, 1);
         } else {
             BuildCache::count_outcome(cache_cfg, 2);
@@ -4433,6 +4549,13 @@ int compile_main(Options& opt) {
         }
     }
     if (units.empty()) Ftl::fatal("undefined reference to 'main'");
+    if (!opt.link.glibc_bridge && !opt.no_glibc_bridge && !Ftl::diag_no_warnings()
+        && std::any_of(units.begin(), units.end(), [](const Unit& u) { return u.link.glibc_bridge; })) {
+        if (!opt.explicit_pie.empty())
+            Ftl::diag_driver_message(false, opt.explicit_pie + " has no effect with -fdlopen from an input object: the program loads at a fixed address");
+        if (opt.explicit_static)
+            Ftl::diag_driver_message(false, "-static has no effect with -fdlopen from an input object: the program is a dynamic executable that glibc's loader starts");
+    }
     bool all_w = std::all_of(units.begin(), units.end(), [](const Unit& u) { return u.no_warnings; });
     if (!sources || all_w) {
         Ftl::diag_set_no_warnings(true);

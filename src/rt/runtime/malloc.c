@@ -432,7 +432,8 @@ long __ftl_class_size(long c) {
   long k = c - 65;
   return (4 + (k & 3) + 1) << (10 + k / 4 - 2);
 }
-__thread char* __ftl_big_cache[4];
+#define __FTL_BIG_LOCAL 4
+__thread char* __ftl_big_cache[__FTL_BIG_LOCAL];
 #define __FTL_BIG_KEEP (8388608L - 16)
 long __ftl_big_size(char* b) { return b ? __FTL_SIZE(*(long*)(b - 16)) : 0; }
 #define __FTL_BIG_SHARED 4
@@ -1067,3 +1068,6 @@ void __ftl_bt_free(void* h) {
 __attribute__((noinline)) long __ftl_mismatch32(const char* x, const char* y, long n);
 __attribute__((noinline)) int __ftl_memeq32(const char* x, const char* y, long n) { return __ftl_mismatch32(x, y, n) == n; }
 const unsigned* __ftl_find_u32(const unsigned* p, const unsigned* e, unsigned v);
+#if defined(__aarch64__)
+const unsigned long* __ftl_find_u64(const unsigned long* p, const unsigned long* e, unsigned long v);
+#endif

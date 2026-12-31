@@ -2,6 +2,22 @@
 
 All notable `warpcc` and `libwarpcc` changes beyond upstream `rysana-os/ftlc` are documented here.
 
+## [0.4.0] - 2026-12-31
+
+### Upstream `FTLC 0.5.10` Alignment & `FTL TS` Support
+- **Merged upstream `rysana-os/ftlc 0.5.10` (`7233e2ee`, spanning `0.5.8`, `0.5.9`, and `0.5.10`):**
+  - Adopts upstream's ARM64 codegen improvements (interprocedural register preservation across calls via bottom-up `callees_first`, PC-relative `A64Adr21` and `A64Literal19` global/literal addressing for executables, 16-byte NEON `strlen`/`strchr`/`memchr`/`strcmp`/`find_any4`/`find_pair`, ARM64 loop-nest unrolling `target_unrolls_nests`, expanded loop and SLP auto-vectorization for floating-point/records/clamps/search loops, flag reuse, cross-iteration carry propagation, and small-local register promotion).
+  - Adopts upstream's `_Noreturn` load-hoisting bugfix, AVX2 unsigned range ternary bugfix, improved compile-cache invalidation (`FTLC_CACHE_VERIFY=full`), experimental `-fdlopen` / `__builtin_ftl_callback`, and upstream `ts/` (`FTL TS` 0.25.2, preserving all MIT and Apache-2.0 notices verbatim).
+- **Clean Coexistence & Delta Shrinkage (`src/rt/runtime/{dlopen.c,posix_more.c,malloc.c}`, `src/rt/os/linux.c`, `src/arch/{a64,x64}/codegen.cpp`, `src/os/linux/{elf.cpp,elf_dyn.h}`, `src/os/{jit_blob.cpp,macos/macho.cpp}`, `src/driver/main.cpp`, `src/ir/pipeline.cpp`):**
+  - Deleted `warpcc`'s duplicate `dlopen`/`dlsym`/`dlclose`/`dlerror`/`dladdr` block in `posix_more.c` and composed Linux `dlopen` cleanly in upstream's `src/rt/runtime/dlopen.c` (`__builtin_ftl_glibc_bridge()` routes to upstream `-fdlopen`; default mode routes to `warpcc`'s dynamic ELF `elf_dyn.h`), rejecting incompatible `-fdlopen` + `-shared`/`--emit-jit-blob`/`.so` combinations cleanly in `src/driver/main.cpp`.
+  - Unified `#define __FTL_BIG_LOCAL 4` across `malloc.c`, `linux.c`, and upstream's `dlopen.c` (`__ftl_visitor_gone()`) so visitor threads drain all 4 local large-allocation cache slots on exit.
+  - Dropped `warpcc`'s superseded 7-arg `__ftl_fnptr_raw` patch in `src/arch/a64/codegen.cpp` now that upstream ships `__ftl_fnptr_raw_wide`, and enabled `target_loads_libraries` / `Parser::loads_libraries()` for Linux `dlopen`, `-shared`, and `--emit-jit-blob` so 6-to-15-int-arg foreign host callbacks route cleanly through `__ftl_fnptr_raw_wide`.
+  - Preserved `warpcc v0.3.5`'s ARM64 LSE `-march=native` fix, `WJIT_FLAG_A64_LSE` validation, and `/proc/self/auxv` detector, and added `RelocKind::A64Adr21` and `RelocKind::A64Literal19` support in `src/os/linux/elf_dyn.h` and `src/os/macos/macho.cpp` (with explicit guards in `src/os/jit_blob.cpp` while `WJIT0002` and `-shared` stay safely on `pie_output = true`).
+  - Excluded `m.shared`, `m.indirect_tls`, and `m.host_data_exports` from `IR::module_key()` executable cache reuse.
+- **Tooling & Regression Suite (`scripts/sync_ftlc.sh`, `Makefile`, `tests_warpcc/test_v0_4_0_regressions.py`, `tests_warpcc/run_suite.cpp`):**
+  - Added `--with-ts` SHA-256-verified `ftl-ts` install support to `scripts/sync_ftlc.sh` and an optional `make ftl-ts` build target in `Makefile`.
+  - Added `tests_warpcc/test_v0_4_0_regressions.py` verifying `0.5.10` version reporting, `-fdlopen` + `-shared` mutual exclusion, Linux `-fdlopen` and `warpcc` dynamic `dlopen` coexistence (including `A64Adr21`/`A64Literal19` in `elf_dyn.h`), `_Noreturn` load-hoisting safety, NEON string routines, and `WJIT0002` call-heavy execution.
+
 ## [0.3.5] - 2026-12-30
 
 ### Native ARM64 Linux LSE Atomics in `WJIT0002` and `-shared`

@@ -182,11 +182,16 @@ int main() {
         assert rr.returncode == 0 and "MULTI_TU_OK 117 225" in rr.stdout, f"multi-TU run failed: {rr.stdout} {rr.stderr}"
         print("[PASS] v0.3.4-4: Multi-TU macro/anon-ns/static isolation passed")
 
-        # 5. scripts/sync_ftlc.sh version derivation check
+        # 5. scripts/sync_ftlc.sh version derivation check (must match src/version.h)
+        import re
+        vh = open(os.path.join(repo_root, "src", "version.h")).read()
+        m = re.search(r'ftlc_public_version\s*=\s*"([^"]+)"', vh)
+        assert m, f"Could not parse ftlc_public_version from src/version.h"
+        expected_ver = m.group(1)
         sync_sh = os.path.join(repo_root, "scripts", "sync_ftlc.sh")
         r = run(["bash", sync_sh, "--print-version"])
-        assert r.returncode == 0 and r.stdout.strip() == "0.5.7", f"sync_ftlc.sh --print-version failed: {r.stdout} {r.stderr}"
-        print("[PASS] v0.3.4-5: scripts/sync_ftlc.sh parses src/version.h (0.5.7)")
+        assert r.returncode == 0 and r.stdout.strip() == expected_ver, f"sync_ftlc.sh --print-version failed: got {r.stdout.strip()!r}, expected {expected_ver!r} ({r.stderr})"
+        print(f"[PASS] v0.3.4-5: scripts/sync_ftlc.sh parses src/version.h ({expected_ver})")
 
     print("ALL WARPCC v0.3.4 REGRESSIONS PASSED")
     return 0

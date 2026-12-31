@@ -194,6 +194,8 @@ int main(int argc, char** argv) {
                      "python3 tests_warpcc/test_v0_3_4_regressions.py " + cc});
     steps.push_back({"run_v0_3_5_regressions",
                      "python3 tests_warpcc/test_v0_3_5_regressions.py " + cc});
+    steps.push_back({"run_v0_4_0_regressions",
+                     "python3 tests_warpcc/test_v0_4_0_regressions.py " + cc});
     if (macos) {
         steps.push_back({"build_wave4b_regression",
                          cc + " -std=c++23 -O3 tests_warpcc/test_wave4_dynlink_omp_wsql.cpp -o tests_warpcc/test_wave4_dynlink_omp_wsql"});

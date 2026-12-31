@@ -3309,6 +3309,8 @@ struct Preprocessor {
         else if (found && S_ISCHR(st.st_mode) && limit < 0)
             fatal(loc, "cannot #embed the device '{}' without limit(N)", path);
         if (FILE* f = found ? std::fopen(path.c_str(), "rb") : nullptr) {
+            struct stat opened;
+            String stamp = Track::on() && fstat(fileno(f), &opened) == 0 ? Track::read_stamp(opened) : String();
             char buf[65536];
             usize want = limit >= 0 && (!S_ISREG(st.st_mode) || !Track::on()) ? usize(limit) : ~usize{0};
             if (S_ISREG(st.st_mode) && st.st_size > 0)
@@ -3318,7 +3320,7 @@ struct Preprocessor {
                  && (n = std::fread(buf, 1, min(sizeof buf, want - bytes.size()), f)) > 0;)
                 bytes.append(buf, n);
             std::fclose(f);
-            Track::read(path, bytes);
+            Track::read(path, bytes, stamp);
         } else {
             fatal(loc, "'{}' file not found", path);
         }
@@ -5787,8 +5789,8 @@ struct Preprocessor {
         Vec<u8> braces;
         usize inside = 0, parens = 0;
         bool is_static = false, is_const = false, call = false, ns = false, in_static = false, first = true, init = false;
-        bool shared = false;
-        auto fresh = [&] { is_static = is_const = shared = call = ns = init = false, parens = 0, first = true; };
+        bool shared = false, tmpl = false;
+        auto fresh = [&] { is_static = is_const = shared = tmpl = call = ns = init = false, parens = 0, first = true; };
         for (usize k = 0; k < s.size(); ++k) {
             Tok t = s[k].kind;
             if (t == Tok::Hash && s[k].line_start) {
@@ -5816,7 +5818,7 @@ struct Preprocessor {
             if (t == Tok::KwNamespace && k + 1 < s.size() && s[k + 1].kind == Tok::LBrace) unnamed = true;
             if (t == Tok::KwNamespace || (t == Tok::KwExtern && first)) ns = true;
             else if (t == Tok::KwStatic) is_static = true;
-            else if (t == Tok::KwInline || t == Tok::KwTemplate) shared = true;
+            else if (t == Tok::KwInline || t == Tok::KwTemplate) shared = true, tmpl |= t == Tok::KwTemplate;
             else if (t == Tok::KwConst || t == Tok::KwConstexpr) is_const = true;
             else if (t == Tok::Star && !init) is_const = false;
             else if (t == Tok::Comma && parens == 0) init = false;
@@ -5829,6 +5831,11 @@ struct Preprocessor {
             bool ends = t == Tok::Semi || (parens == 0 && (t == Tok::Assign || t == Tok::LBrace));
             if (internal && ends && is_static && call && t == Tok::LBrace && !inside) *internal = true;
             if (ends && is_static && !is_const && !(call && t == Tok::LBrace) && (!inside || in_static)) return 2;
+            if (ends && is_static && tmpl && !call && !inside) return 2;
+            if (inside && in_static && lex_options.cxx
+                && (t == Tok::KwStruct || t == Tok::KwClass || t == Tok::KwEnum || (t == Tok::Ident && s[k].sym == S_union)
+                    || (t == Tok::LBrack && s[k - 1].kind != Tok::Ident && s[k - 1].kind != Tok::RBrack && s[k - 1].kind != Tok::RParen)))
+                return 2;
             if (t == Tok::LBrace) {
                 bool open = !inside && ns && !call;
                 if (!inside && !open) in_static = is_static && call;

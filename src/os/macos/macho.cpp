@@ -357,6 +357,14 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                 patch(at, (v & 0xFFFF) << 5), patch(at + 4, (v >> 16) << 5);
                 break;
             }
+            case RelocKind::A64Adr21:
+            case RelocKind::A64Literal19: {
+                i64 off = i64(addr - pc);
+                if (off >= (i64{1} << 20) || off < -(i64{1} << 20)) fatal("internal: data too far for adr");
+                if (r.kind == RelocKind::A64Literal19 && (off & 3)) fatal("internal: a misaligned literal");
+                patch(at, u32(off & 3) << 29 | (u32(off >> 2) & 0x7FFFFu) << 5);
+                break;
+            }
             case RelocKind::A64AdrPage21: adrp(at, pc, addr); break;
             case RelocKind::A64Lo12: {
                 u32 w;

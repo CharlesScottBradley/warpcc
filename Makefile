@@ -54,7 +54,7 @@ TOOL_FLAGS := -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter
 FLAGS      := $(TOOL_FLAGS) -Werror
 PLUG_FLAGS := -DFTLC_PLUGINS -Iplugins
 
-.PHONY: host all libjit test-libjit bootstrap sync-ftlc install-local clean mkembed macos linux-a64 linux-x64 test-macos test-linux
+.PHONY: host all libjit ftl-ts test-libjit bootstrap sync-ftlc install-local clean mkembed macos linux-a64 linux-x64 test-macos test-linux
 
 # Default target: build native build/warpcc for the current host OS/arch
 host: bootstrap mkembed
@@ -105,6 +105,20 @@ bootstrap:
 
 sync-ftlc:
 	./scripts/sync_ftlc.sh --version "$(FTLC_BASE_TAG)" --target "$(HOST_TARGET)" --out "$(PREFIX)/bin/ftlc"
+
+ftl-ts: host
+	@mkdir -p build/ts
+	./build/warpcc -w -O3 -Its/src ts/src/cli/main.cpp -o build/ts/bare
+	@if [ "$(HOST_TARGET)" = "x64-linux" ]; then \
+		./build/warpcc -O3 ts/src/tools/layout.cpp -o build/ts/layout; \
+		./build/ts/layout apply build/ts/bare ts/src/tools/order.bin build/ts/moved; \
+		./build/ts/moved --embed-libs build/ftl-ts; \
+	elif [ "$(HOST_TARGET)" = "a64-linux" ]; then \
+		./build/ts/bare --embed-libs build/ftl-ts; \
+	else \
+		cp build/ts/bare build/ftl-ts; \
+	fi
+	@chmod +x build/ftl-ts
 
 install-local: host libjit
 	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib" "$(PREFIX)/include"
