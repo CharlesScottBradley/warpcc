@@ -84,7 +84,8 @@ jobs:
         run: |
           set -euo pipefail
           make ptx libcuda test-libcuda
-          ! ldd build/libwarpcc.so build/libwarpcc_cuda.so | grep -i cuda
+          ! ldd build/libwarpcc.so | grep -iE 'libcuda|libcudart|libnvrtc'
+          ! ldd build/libwarpcc_cuda.so | grep -iE 'libcuda|libcudart|libnvrtc'
 
       - name: Verify byte-identical stage2 == stage3 self-host
         shell: bash

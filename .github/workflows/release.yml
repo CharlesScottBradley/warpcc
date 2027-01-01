@@ -102,7 +102,8 @@ jobs:
             readelf -sW --version-info build/libwarpcc.so | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -u
             ldd build/libwarpcc.so
             ldd build/libwarpcc_cuda.so
-            ! ldd build/libwarpcc.so build/libwarpcc_cuda.so | grep -i cuda
+            ! ldd build/libwarpcc.so | grep -iE 'libcuda|libcudart|libnvrtc'
+            ! ldd build/libwarpcc_cuda.so | grep -iE 'libcuda|libcudart|libnvrtc'
           fi
 
       - name: Package self-contained release archive
