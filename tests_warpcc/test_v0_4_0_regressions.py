@@ -14,7 +14,6 @@ v0.4.0 regression suite (upstream FTLC 0.5.10 merge & coexistence):
 """
 
 import ctypes
-import os
 import platform
 import subprocess
 import sys
