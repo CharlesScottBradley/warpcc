@@ -80,6 +80,10 @@ inline bool is_allowed_jit_flag(StringView a) {
     return warpcc_wjit::is_allowed_jit_flag(std::string_view(a.data(), a.size()));
 }
 
+inline bool is_allowed_ptx_flag(StringView a) {
+    return warpcc_wjit::is_allowed_ptx_flag(std::string_view(a.data(), a.size()));
+}
+
 struct StandbyChild {
     pid_t pid = -1;
     int cmd_w = -1;
@@ -106,8 +110,14 @@ struct StandbyChild {
 
 } // namespace detail
 
+enum class ServerMode : u8 {
+    WjitCxx = 0,
+    WjitC = 1,
+    PtxCuda = 2,
+};
+
 template <typename CompileFn>
-inline int serve_loop(const void* img_ptr, usize img_size, bool default_cxx, CompileFn&& run_child_compile) {
+inline int serve_loop(const void* img_ptr, usize img_size, ServerMode mode, CompileFn&& run_child_compile) {
     using namespace warpcc_wjit;
     std::signal(SIGPIPE, SIG_IGN);
 
@@ -126,7 +136,8 @@ inline int serve_loop(const void* img_ptr, usize img_size, bool default_cxx, Com
     detail::set_cloexec(req_fd);
     detail::set_cloexec(resp_fd);
 
-    const char* lang_arg = default_cxx ? "c++" : "c";
+    const bool is_ptx = (mode == ServerMode::PtxCuda);
+    const char* lang_arg = is_ptx ? "cu" : (mode == ServerMode::WjitCxx ? "c++" : "c");
 
     auto spawn_standby = [&]() -> detail::StandbyChild {
         detail::StandbyChild ch;
@@ -184,10 +195,10 @@ inline int serve_loop(const void* img_ptr, usize img_size, bool default_cxx, Com
             Ftl::Backend::jit_blob_out_fd = out_p[1];
             Vec<String> argv_store;
             argv_store.reserve(chdr.n_args + 10);
-            argv_store.push_back("warpcc");
-            argv_store.push_back("--emit-jit-blob");
+            argv_store.push_back(is_ptx ? "warpcc-ptx" : "warpcc");
+            argv_store.push_back(is_ptx ? "-ptx" : "--emit-jit-blob");
             argv_store.push_back("--cache=off");
-            argv_store.push_back("--diagnostics-format=json");
+            if (!is_ptx) argv_store.push_back("--diagnostics-format=json");
             usize pos = 0;
             for (u32 k = 0; k < chdr.n_args && pos < abuf.size(); ++k) {
                 usize nul = abuf.find('\0', pos);
@@ -257,7 +268,8 @@ inline int serve_loop(const void* img_ptr, usize img_size, bool default_cxx, Com
             usize nul = args_buf.find('\0', pos);
             if (nul == String::npos) nul = args_buf.size();
             StringView flag(args_buf.data() + pos, nul - pos);
-            if (!detail::is_allowed_jit_flag(flag)) {
+            const bool flag_ok = is_ptx ? detail::is_allowed_ptx_flag(flag) : detail::is_allowed_jit_flag(flag);
+            if (!flag_ok) {
                 bad_flag = String(flag);
                 break;
             }
@@ -460,6 +472,12 @@ inline int serve_loop(const void* img_ptr, usize img_size, bool default_cxx, Com
     ::close(req_fd);
     ::close(resp_fd);
     return 0;
+}
+
+template <typename CompileFn>
+inline int serve_loop(const void* img_ptr, usize img_size, bool default_cxx, CompileFn&& run_child_compile) {
+    return serve_loop(img_ptr, img_size, default_cxx ? ServerMode::WjitCxx : ServerMode::WjitC,
+                      std::forward<CompileFn>(run_child_compile));
 }
 
 } // namespace Ftl::JitServer

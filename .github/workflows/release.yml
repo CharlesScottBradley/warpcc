@@ -97,9 +97,12 @@ jobs:
           rm -rf /tmp/warpcc_s2 /tmp/warpcc_s3
 
           if [ "${{ runner.os }}" = "Linux" ]; then
-            echo "=== Linux ELF symbol version audit (build/libwarpcc.so) ==="
+            make ptx libcuda test-libcuda
+            echo "=== Linux ELF symbol version audit (build/libwarpcc.so & build/libwarpcc_cuda.so) ==="
             readelf -sW --version-info build/libwarpcc.so | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -u
             ldd build/libwarpcc.so
+            ldd build/libwarpcc_cuda.so
+            ! ldd build/libwarpcc.so build/libwarpcc_cuda.so | grep -i cuda
           fi
 
       - name: Package self-contained release archive
@@ -120,6 +123,21 @@ jobs:
           install -m 644 WARPCC.md "${STAGE}/WARPCC.md"
           tar -czf "release-dist/${NAME}.tar.gz" -C release-dist "${NAME}"
           rm -rf "${STAGE}"
+
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            CNAME="warpcc-cuda-${TAG}-${{ matrix.os_arch }}"
+            CSTAGE="release-dist/${CNAME}"
+            mkdir -p "${CSTAGE}/bin" "${CSTAGE}/lib" "${CSTAGE}/include"
+            install -m 755 build/warpcc-ptx "${CSTAGE}/bin/warpcc-ptx"
+            install -m 755 build/libwarpcc_cuda.so "${CSTAGE}/lib/libwarpcc_cuda.so"
+            install -m 644 build/libwarpcc_cuda.a "${CSTAGE}/lib/libwarpcc_cuda.a"
+            install -m 644 include/warpcc_cuda.h "${CSTAGE}/include/warpcc_cuda.h"
+            install -m 644 LICENSE "${CSTAGE}/LICENSE"
+            install -m 644 readme.md "${CSTAGE}/README.md"
+            install -m 644 WARPCC.md "${CSTAGE}/WARPCC.md"
+            tar -czf "release-dist/${CNAME}.tar.gz" -C release-dist "${CNAME}"
+            rm -rf "${CSTAGE}"
+          fi
           ls -lh release-dist/
 
       - name: Upload release tarball
@@ -195,9 +213,11 @@ jobs:
               - `warpcc-{tag}-darwin-arm64.tar.gz` (Apple Silicon macOS)
               - `warpcc-{tag}-linux-aarch64.tar.gz` (ARM64 Linux)
               - `warpcc-{tag}-linux-x86_64.tar.gz` (x86-64 Linux)
+              - `warpcc-cuda-{tag}-linux-aarch64.tar.gz` (optional ARM64 Linux CUDA PTX emitter and `libwarpcc_cuda.so`)
+              - `warpcc-cuda-{tag}-linux-x86_64.tar.gz` (optional x86-64 Linux CUDA PTX emitter and `libwarpcc_cuda.so`)
               - `SHA256SUMS.txt`
 
-              Each archive includes `bin/warpcc`, `lib/libwarpcc.{{dylib,so}}`, `lib/libwarpcc.a`, `include/warpcc_jit.h`, `LICENSE`, `README.md`, and `WARPCC.md`.
+              Each CPU archive includes `bin/warpcc`, `lib/libwarpcc.{{dylib,so}}`, `lib/libwarpcc.a`, `include/warpcc_jit.h`, `LICENSE`, `README.md`, and `WARPCC.md`. Each optional CUDA archive includes `bin/warpcc-ptx`, `lib/libwarpcc_cuda.so`, `lib/libwarpcc_cuda.a`, `include/warpcc_cuda.h`, `LICENSE`, `README.md`, and `WARPCC.md`.
 
               See `CHANGELOG.md` for full release details.
           """)

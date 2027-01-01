@@ -175,4 +175,46 @@ inline bool is_allowed_jit_flag(std::string_view a) {
     return false;
 }
 
+// Strict flag allowlist for warpcc-ptx --ptx-server (CUDA device-only PTX compilation).
+inline bool is_allowed_ptx_flag(std::string_view a) {
+    if (a.empty() || a[0] != '-') return false;
+    if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3"
+        || a == "-use_fast_math" || a == "--use_fast_math"
+        || a == "-ftz=true" || a == "-ftz=false"
+        || a == "-prec-div=true" || a == "-prec-div=false"
+        || a == "-prec-sqrt=true" || a == "-prec-sqrt=false"
+        || a == "-fmad=true" || a == "-fmad=false"
+        || a == "--no-host-includes"
+        || a == "-w" || a == "-Wall" || a == "-Wextra" || a == "-Werror")
+        return true;
+    if (a.starts_with("-arch=sm_")) {
+        std::string_view rest = a.substr(9);
+        if (rest.size() < 2 || rest.size() > 4) return false;
+        size_t n = rest.size();
+        if (rest.back() == 'a' || rest.back() == 'f') --n;
+        if (n < 2) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (rest[i] < '0' || rest[i] > '9') return false;
+        return true;
+    }
+    if (a.starts_with("-maxrregcount=")) {
+        std::string_view rest = a.substr(14);
+        if (rest.empty() || rest.size() > 3) return false;
+        for (char c : rest)
+            if (c < '0' || c > '9') return false;
+        return true;
+    }
+    if (a.starts_with("-D") && a.size() > 2) {
+        std::string_view rest = a.substr(2);
+        size_t eq = rest.find('=');
+        std::string_view name = eq == std::string_view::npos ? rest : rest.substr(0, eq);
+        if (!is_safe_macro_ident(name)) return false;
+        for (char c : rest)
+            if (c == '\n' || c == '\r') return false;
+        return true;
+    }
+    if (a.starts_with("-U") && a.size() > 2) return is_safe_macro_ident(a.substr(2));
+    return false;
+}
+
 } // namespace warpcc_wjit

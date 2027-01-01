@@ -16,6 +16,7 @@ v0.4.0 regression suite (upstream FTLC 0.5.10 merge & coexistence):
 import ctypes
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,9 +39,13 @@ def main() -> int:
     is_macos = platform.system() == "Darwin"
     is_arm64 = platform.machine() in ("aarch64", "arm64")
 
-    # 1. Version check
+    # 1. Version check (read expected base version dynamically from src/version.h)
+    ver_h = (Path(__file__).resolve().parent.parent / "src" / "version.h").read_text(encoding="utf-8")
+    m = re.search(r'ftlc_public_version\s*=\s*"([^"]+)"', ver_h)
+    assert m, "Could not parse ftlc_public_version from src/version.h"
+    expected_ver = m.group(1)
     ver = run([warpcc, "--version"]).stdout
-    assert "0.5.10" in ver, f"Expected 0.5.10 in --version, got: {ver}"
+    assert expected_ver in ver, f"Expected {expected_ver} in --version, got: {ver}"
 
     with tempfile.TemporaryDirectory(prefix="warpcc_v040_") as td:
         tmp = Path(td)
