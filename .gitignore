@@ -7,3 +7,4 @@ tests_warpcc/test_*
 !tests_warpcc/*.cpp
 !tests_warpcc/*.hpp
 !tests_warpcc/*.py
+!tests_warpcc/*.c

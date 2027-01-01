@@ -78,6 +78,14 @@ jobs:
           set -euo pipefail
           make test-libjit
 
+      - name: Build and test optional Linux warpcc-ptx and libwarpcc_cuda.so
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ptx libcuda test-libcuda
+          ! ldd build/libwarpcc.so build/libwarpcc_cuda.so | grep -i cuda
+
       - name: Verify byte-identical stage2 == stage3 self-host
         shell: bash
         run: |

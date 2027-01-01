@@ -1,14 +1,14 @@
 # warpcc
 
-An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.5.10`) adding `libwarpcc` v0.3 zero-disk in-process W^X JIT compilation (`WJIT0002` + preloaded standby `--jit-server` + pure C23 mode), pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` capability gate with IR verification and `warpdb_schema`), and multi-slot large-allocation caching.
+An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.com/rysana-os/ftlc) (`0.6.1`) adding `libwarpcc` v0.3 zero-disk in-process W^X JIT compilation (`WJIT0002` + preloaded standby `--jit-server` + pure C23 mode), an optional separate CUDA PTX zygote (`warpcc-ptx` / `libwarpcc_cuda.so` targeting `sm_70` through `sm_121` on Linux x86-64 and ARM64), pure-PIC shared libraries (`-shared`), real `dlopen`/`dlsym`/`dladdr`, external `.dylib`/`.tbd`/`.so`/`-framework` linking, native OpenMP 4.5 (`-fopenmp`), 10 built-in compile-time plugins (`-DFTLC_PLUGINS`, including WarpDB's `[[warpdb::udf]]` / `[[warpdb::arena]]` capability gate with IR verification and `warpdb_schema`), and multi-slot large-allocation caching.
 
 > **Trademark and License Notice:** `warpcc` is an independent, modified fork of FTLC (`MIT License`, Copyright (c) 2026 Rysana, Inc.). Per Rysana's trademark policy, this modified distribution uses the distinct name `warpcc`. All upstream MIT and third-party notices in [LICENSE](LICENSE) and [ts/NOTICE.md](ts/NOTICE.md) are preserved intact, and all new modular C++23 subsystems are released under the same MIT License (`Copyright (c) 2026 Charles Scott Bradley`).
 
 ---
 
-## Upstream `0.5.10` Alignment
+## Upstream `0.6.1` Alignment
 
-`warpcc v0.4.0` builds on the `rysana-os/ftlc 0.5.10` (`7233e2ee`) base, incorporating upstream's ARM64 codegen upgrades (bottom-up interprocedural register preservation across calls, PC-relative `A64Adr21`/`A64Literal19` global addressing, 16-byte NEON string routines, loop-nest unrolling, expanded loop/SLP auto-vectorization, and small-local register promotion), `_Noreturn` load-hoisting and AVX2 bugfixes, experimental `-fdlopen` / `__builtin_ftl_callback`, and upstream `ts/` (`FTL TS` 0.25.2). `warpcc` retains its native ARM64 Linux LSE `-march=native` fix, `WJIT_FLAG_A64_LSE` load-time CPU check, and portable `/proc/self/auxv` LSE detection, composes Linux `dlopen` cleanly in `src/rt/runtime/dlopen.c` alongside upstream `-fdlopen`, unifies `__FTL_BIG_LOCAL` (4 slots) across `malloc.c`, `linux.c`, and `dlopen.c`, and drops superseded `posix_more.c` and `__ftl_fnptr_raw` deltas.
+`warpcc v0.5.0` builds on the `rysana-os/ftlc 0.6.1` (`a7bc9d7`) base, incorporating upstream's zero-LLVM CUDA PTX backend (`src/cuda/`, `sm_70` through `sm_121`), built-in `<ftl/*>` libraries (`crypto`, `tls`, `web`, `compress`, `json`, `jit`), hardware SHA-256, faster shortest-double formatting, FTL TS `0.25.3`, and the `0.6.1` copy-constructor overload fix. CPU `warpcc` and `libwarpcc` remain built without `FTLC_CUDA=1`, while optional Linux CUDA PTX compilation ships as a separate `warpcc-ptx` binary and `libwarpcc_cuda.so` C ABI (`include/warpcc_cuda.h`) backed by `--ptx-server`.
 
 ---
 
@@ -46,17 +46,20 @@ An open-source (MIT) C23/C++23 compiler fork of [rysana-os/ftlc](https://github.
 ## Building and Testing (C++23)
 
 ```sh
-make               # auto-bootstraps verified FTLC 0.5.10 if needed and builds native build/warpcc
+make               # auto-bootstraps verified FTLC 0.6.1 if needed and builds native build/warpcc
 make libjit        # builds build/libwarpcc.{dylib,so} and build/libwarpcc.a
+make ptx libcuda   # Linux only: builds optional build/warpcc-ptx and build/libwarpcc_cuda.so
 make all           # builds a64-macos, a64-linux, x64-linux, and libjit with 0 warnings
 make ftl-ts        # optional: builds upstream FTL TS (ts/) into build/ftl-ts using build/warpcc
 make sync-ftlc     # installs SHA-256-verified stock FTLC matching src/version.h into ~/.ftlc/bin/ftlc
 make install-local # installs warpcc, libwarpcc, and warpcc_jit.h into ~/.ftlc
+make install-cuda  # Linux only: installs warpcc-ptx, libwarpcc_cuda.so, and warpcc_cuda.h into ~/.ftlc
 make test-libjit   # runs the 61-check C++ libwarpcc suite and Python ctypes C-ABI check
+make test-libcuda  # Linux only: runs the C libwarpcc_cuda PTX zygote test suite
 make test-macos    # compiles and runs the C++23 suite on Apple Silicon macOS
 make test-linux    # compiles and runs the C++23 suite on ARM64/x64 Linux
 ```
 
-## Verification Summary (`v0.4.0`: `FTLC 0.5.10` Base + `libwarpcc` v0.3)
+## Verification Summary (`v0.5.0`: `FTLC 0.6.1` Base + `libwarpcc` v0.3 + `libwarpcc_cuda` v0.1)
 
-- **3-Platform Native CI (`macos-arm64`, `linux-arm64`, `linux-x86_64`):** `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror`, byte-identical `stage2 == stage3` self-host on all three targets, full compiler/runtime/plugin/OpenMP/`v0.3.3`/`v0.3.4`/`v0.3.5`/`v0.4.0` suites (including `48/48` UDF attack rejections, ARM64 Linux LSE `ldadd` disassembly verification, and Linux `-fdlopen` + dynamic `dlopen` coexistence), and `61/61` `libwarpcc` JIT + Python ctypes C-ABI checks.
+- **3-Platform Native CI (`macos-arm64`, `linux-arm64`, `linux-x86_64`):** `0` warnings under `-std=c++23 -O3 -Wall -Wextra -Werror`, byte-identical `stage2 == stage3` self-host on all three targets, full compiler/runtime/plugin/OpenMP regression suites, `61/61` `libwarpcc` JIT + Python ctypes C-ABI checks, and Linux `warpcc-ptx` + `libwarpcc_cuda.so` PTX zygote tests across `sm_80`, `sm_90`, `sm_100`, and `sm_121` with zero hard CUDA link dependencies.

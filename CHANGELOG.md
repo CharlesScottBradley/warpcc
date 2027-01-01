@@ -2,6 +2,18 @@
 
 All notable `warpcc` and `libwarpcc` changes beyond upstream `rysana-os/ftlc` are documented here.
 
+## [0.5.0] - 2027-01-01
+
+### Upstream `FTLC 0.6.1` Alignment & Optional CUDA PTX Zygote (`warpcc-ptx` / `libwarpcc_cuda.so`)
+- **Merged upstream `rysana-os/ftlc 0.6.1` (`a7bc9d7`, spanning `0.5.11`, `0.6.0`, and `0.6.1`):**
+  - Adopts upstream's experimental zero-LLVM CUDA PTX optimizing backend (`src/cuda/`, targeting `sm_70` through `sm_121` including PTX 9.0 / CUDA 13.0), built-in `<ftl/*>` libraries (`crypto`, `tls`, `web`, `compress` gzip/zstd, `json`, `jit`), hardware SHA-256 instructions, faster shortest-double `std::to_chars`/`std::format`, FTL TS `0.25.3`, and the `0.6.1` copy-constructor overload resolution fix.
+  - Preserves `warpcc`'s CPU compiler (`build/warpcc`) and `libwarpcc` (`WARPCC_JIT_ABI_VERSION == 1u`) completely separate from `FTLC_CUDA=1`, obeying upstream's guidance to keep CPU-only compilation unaffected by CUDA frontend divergence.
+- **Separate Zero-Disk CUDA PTX Compiler & C ABI (`src/os/{jit_blob.h,jit_server.h}`, `src/cuda/driver/device_pass.cpp`, `src/front/include_expand.cpp`, `src/driver/main.cpp`, `include/warpcc_cuda.h`, `src/jit/warpcc_cuda.cpp`, `Makefile`):**
+  - Added optional Linux targets `make ptx` (`build/warpcc-ptx`, built natively on both `a64-linux` and `x64-linux` with `-DFTLC_CUDA=1 -include src/cuda/core_includes.h`) and `make libcuda` (`build/libwarpcc_cuda.so` and `build/libwarpcc_cuda.a`, `WARPCC_CUDA_ABI_VERSION == 1u`, zero hard CUDA link dependencies).
+  - Extended `Ftl::JitServer::serve_loop` with `ServerMode::PtxCuda` (`warpcc-ptx --ptx-server`), reusing the preloaded CoW standby forked zygote pool to stream CUDA C++ device source over pipes directly into PTX text (`write_ptx` -> `jit_blob_out_fd`, zero disk I/O) with a strict PTX compiler-flag allowlist (`is_allowed_ptx_flag`) and embedded-only CUDA header resolution under `--no-host-includes`.
+  - Added `tests_warpcc/test_warpcc_cuda.c` (`make test-libcuda`) verifying multi-SM PTX emission (`sm_80`, `sm_90`, `sm_100`, `sm_121`), syntax error recovery, invalid SM rejection, and 4-thread concurrent compilation across Linux x86-64 and ARM64 CI without requiring a GPU runner.
+  - Updated `.github/workflows/release.yml` to publish optional `warpcc-cuda-v0.5.0-linux-{aarch64,x86_64}.tar.gz` archives alongside unchanged CPU archives and `SHA256SUMS.txt`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Upstream `FTLC 0.5.10` Alignment & `FTL TS` Support

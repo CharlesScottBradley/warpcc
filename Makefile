@@ -54,7 +54,7 @@ TOOL_FLAGS := -std=c++23 -O3 -Wall -Wextra -Wno-unused-parameter
 FLAGS      := $(TOOL_FLAGS) -Werror
 PLUG_FLAGS := -DFTLC_PLUGINS -Iplugins
 
-.PHONY: host all libjit ftl-ts test-libjit bootstrap sync-ftlc install-local clean mkembed macos linux-a64 linux-x64 test-macos test-linux
+.PHONY: host all libjit ptx libcuda ftl-ts test-libjit test-libcuda bootstrap sync-ftlc install-local install-cuda clean mkembed macos linux-a64 linux-x64 test-macos test-linux
 
 # Default target: build native build/warpcc for the current host OS/arch
 host: bootstrap mkembed
@@ -86,6 +86,46 @@ libjit:
 	$(HOST_CXX) -std=c++23 -O3 -fPIC -Wall -Wextra -Werror -Iinclude -Isrc -c src/jit/warpcc_jit.cpp -o build/warpcc_jit.o
 	$(HOST_CXX) -std=c++23 -O3 -fPIC $(LIBJIT_LD) build/warpcc_jit.o -o $(LIBJIT_SO) -pthread
 	ar rcs build/libwarpcc.a build/warpcc_jit.o
+
+# Optional separate CUDA PTX device compiler & zygote library (Linux a64 & x64; zero impact on CPU warpcc/libwarpcc)
+CUDA_FLAGS := -DFTLC_CUDA=1 -include src/cuda/core_includes.h
+ptx: host
+	@if [ "$(HOST_OS)" != "Linux" ]; then \
+		echo "SKIP: warpcc-ptx targets Linux hosts (a64-linux, x64-linux)"; \
+	else \
+		mkdir -p build/gen/cuda; \
+		./build/warpcc $(TOOL_FLAGS) $(HOST_CHAR_FLAG) $(CUDA_FLAGS) src/tools/mkembed.cpp -o build/mkembed-cuda; \
+		./build/mkembed-cuda src build/gen/cuda; \
+		./build/warpcc $(TOOL_FLAGS) $(HOST_CHAR_FLAG) $(CUDA_FLAGS) -Isrc -Ibuild/gen/cuda src/tools/mkimage.cpp -o build/mkimage-cuda; \
+		./build/mkimage-cuda build/gen/cuda/libimage.bin build/gen/cuda/libimage_embed.cpp; \
+		./build/warpcc $(FLAGS) $(HOST_CHAR_FLAG) $(CUDA_FLAGS) -Isrc -Ibuild/gen/cuda src/unity.cpp -static -o build/warpcc-ptx; \
+	fi
+
+libcuda:
+	@if [ "$(HOST_OS)" != "Linux" ]; then \
+		echo "SKIP: libwarpcc_cuda targets Linux hosts (a64-linux, x64-linux)"; \
+	else \
+		mkdir -p build; \
+		$(HOST_CXX) -std=c++23 -O3 -fPIC -Wall -Wextra -Werror -Iinclude -Isrc -c src/jit/warpcc_cuda.cpp -o build/warpcc_cuda.o; \
+		$(HOST_CXX) -std=c++23 -O3 -fPIC -shared -Wl,-soname,libwarpcc_cuda.so -ldl build/warpcc_cuda.o -o build/libwarpcc_cuda.so -pthread; \
+		ar rcs build/libwarpcc_cuda.a build/warpcc_cuda.o; \
+	fi
+
+test-libcuda: ptx libcuda
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests_warpcc/test_warpcc_cuda.c -Lbuild -lwarpcc_cuda $(LIBJIT_RPATH) -pthread -o build/test_warpcc_cuda; \
+		./build/test_warpcc_cuda ./build/warpcc-ptx; \
+	fi
+
+install-cuda: ptx libcuda
+	@if [ "$(HOST_OS)" = "Linux" ]; then \
+		mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib" "$(PREFIX)/include"; \
+		install -m 755 build/warpcc-ptx "$(PREFIX)/bin/warpcc-ptx"; \
+		install -m 755 build/libwarpcc_cuda.so "$(PREFIX)/lib/libwarpcc_cuda.so"; \
+		install -m 644 build/libwarpcc_cuda.a "$(PREFIX)/lib/libwarpcc_cuda.a"; \
+		install -m 644 include/warpcc_cuda.h "$(PREFIX)/include/warpcc_cuda.h"; \
+		echo "Installed warpcc-ptx and libwarpcc_cuda into $(PREFIX)"; \
+	fi
 
 bootstrap:
 	@mkdir -p build
