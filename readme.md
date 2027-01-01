@@ -31,3 +31,7 @@ make test-linux   # runs the Linux compiler and runtime suite
 ## License and Attribution
 
 `warpcc` is an independent modified fork of FTLC (`MIT License`, Copyright (c) 2026 Rysana, Inc.). Per Rysana's trademark policy, this modified distribution uses the distinct name `warpcc`. All upstream MIT, runtime exception, and Apache 2.0 with LLVM exceptions notices in [LICENSE](LICENSE) are preserved intact; new `warpcc` and `libwarpcc` subsystems are released under the MIT License (`Copyright (c) 2026 Charles Scott Bradley`).
+
+---
+
+Built by **[Picasso Studio](https://picassostudio.cc)** ([@picassostudioai](https://x.com/picassostudioai)). Native C++23 and in-process JIT primitives from the Warp family power Picasso Studio — our local accelerator for Claude Code, Codex, Cursor, and OpenCode.
